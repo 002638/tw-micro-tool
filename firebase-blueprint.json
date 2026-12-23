@@ -1,0 +1,97 @@
+{
+  "entities": {
+    "TrafficSummary": {
+      "title": "TrafficSummary",
+      "description": "Global anonymous site-wide visit counter summary.",
+      "type": "object",
+      "properties": {
+        "totalVisits": {
+          "type": "integer",
+          "description": "Cumulative site-wide visits incremented atomically by +1 per unique session."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest visit increment."
+        }
+      },
+      "required": ["totalVisits", "updatedAt"]
+    },
+    "DailyTraffic": {
+      "title": "DailyTraffic",
+      "description": "Daily anonymous visit counter keyed by Asia/Taipei (UTC+8) calendar date.",
+      "type": "object",
+      "properties": {
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
+          "description": "Taiwan (UTC+8) date string matching document ID YYYY-MM-DD."
+        },
+        "visits": {
+          "type": "integer",
+          "description": "Cumulative visits for this date incremented atomically by +1 per unique session."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest daily increment."
+        }
+      },
+      "required": ["date", "visits", "updatedAt"]
+    },
+    "ToolStat": {
+      "title": "ToolStat",
+      "description": "Anonymous view counter for one of the 12 built-in Taiwan Daily Micro-Tools.",
+      "type": "object",
+      "properties": {
+        "toolId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9\\-]+$",
+          "enum": [
+            "bill-splitter",
+            "ecommerce-compare",
+            "salary-overtime",
+            "rent-electricity",
+            "currency-remit",
+            "taiwan-converter",
+            "invoice-barcode",
+            "holiday-calendar",
+            "bank-codes",
+            "direct-message",
+            "emergency-cards",
+            "id-watermark"
+          ],
+          "description": "Allowlisted tool identifier matching the document ID."
+        },
+        "views": {
+          "type": "integer",
+          "description": "Cumulative tool views incremented atomically by +1 per unique session."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest tool view increment."
+        }
+      },
+      "required": ["toolId", "views", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/trafficSummary/{summaryId}": {
+      "schema": { "$ref": "#/entities/TrafficSummary" },
+      "description": "Singleton global traffic summary document restricted strictly to summaryId == 'global'."
+    },
+    "/dailyTraffic/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyTraffic" },
+      "description": "Per-day traffic counters keyed by Taiwan UTC+8 YYYY-MM-DD date string."
+    },
+    "/toolStats/{toolId}": {
+      "schema": { "$ref": "#/entities/ToolStat" },
+      "description": "Per-tool popularity counters restricted to the 12 allowlisted tool IDs."
+    }
+  }
+}

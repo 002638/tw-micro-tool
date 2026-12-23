@@ -1,0 +1,154 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Global Safety Net (Default Deny)
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Hardened Primitives & Allowlist Validators
+    // ===============================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateKey(dateKey) {
+      return dateKey is string
+        && dateKey.size() == 10
+        && dateKey.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
+    }
+
+    function isValidToolId(toolId) {
+      return toolId is string
+        && toolId.size() >= 1
+        && toolId.size() <= 32
+        && toolId.matches('^[a-z0-9\\-]+$')
+        && toolId in [
+          'bill-splitter',
+          'ecommerce-compare',
+          'salary-overtime',
+          'rent-electricity',
+          'currency-remit',
+          'taiwan-converter',
+          'invoice-barcode',
+          'holiday-calendar',
+          'bank-codes',
+          'direct-message',
+          'emergency-cards',
+          'id-watermark'
+        ];
+    }
+
+    // ===============================================================
+    // Validation Blueprints (Anti-Update-Gap Helpers)
+    // ===============================================================
+    function isValidTrafficSummary(data) {
+      return data.keys().hasAll(['totalVisits', 'updatedAt'])
+        && data.keys().hasOnly(['totalVisits', 'updatedAt'])
+        && data.totalVisits is int
+        && data.totalVisits >= 1
+        && data.totalVisits <= 1000000000
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidDailyTraffic(data, dateKey) {
+      return data.keys().hasAll(['date', 'visits', 'updatedAt'])
+        && data.keys().hasOnly(['date', 'visits', 'updatedAt'])
+        && data.date is string
+        && data.date.size() == 10
+        && data.date == dateKey
+        && data.visits is int
+        && data.visits >= 1
+        && data.visits <= 1000000000
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidToolStat(data, toolId) {
+      return data.keys().hasAll(['toolId', 'views', 'updatedAt'])
+        && data.keys().hasOnly(['toolId', 'views', 'updatedAt'])
+        && data.toolId is string
+        && data.toolId.size() >= 1
+        && data.toolId.size() <= 32
+        && data.toolId == toolId
+        && data.views is int
+        && data.views >= 1
+        && data.views <= 1000000000
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection 1: Global Traffic Summary (/trafficSummary/global)
+    // ===============================================================
+    match /trafficSummary/{summaryId} {
+      allow get: if isValidId(summaryId) && summaryId == 'global';
+      allow list: if false;
+      allow create: if isValidId(summaryId)
+        && summaryId == 'global'
+        && isValidTrafficSummary(incoming())
+        && incoming().totalVisits == 1;
+      allow update: if isValidTrafficSummary(incoming())
+        && isValidId(summaryId)
+        && summaryId == 'global'
+        && (
+          // Action: IncrementGlobalVisit (+1 atomic only)
+          incoming().diff(existing()).affectedKeys().hasOnly(['totalVisits', 'updatedAt'])
+          && incoming().totalVisits == existing().totalVisits + 1
+        );
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Collection 2: Daily Traffic (/dailyTraffic/{YYYY-MM-DD})
+    // ===============================================================
+    match /dailyTraffic/{dateKey} {
+      allow get: if isValidDateKey(dateKey);
+      allow list: if false;
+      allow create: if isValidDateKey(dateKey)
+        && isValidDailyTraffic(incoming(), dateKey)
+        && incoming().visits == 1;
+      allow update: if isValidDailyTraffic(incoming(), dateKey)
+        && isValidDateKey(dateKey)
+        && (
+          // Action: IncrementDailyVisit (+1 atomic only, date immutable)
+          incoming().diff(existing()).affectedKeys().hasOnly(['visits', 'updatedAt'])
+          && incoming().date == existing().date
+          && incoming().visits == existing().visits + 1
+        );
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Collection 3: Tool Popularity Stats (/toolStats/{toolId})
+    // ===============================================================
+    match /toolStats/{toolId} {
+      allow get: if isValidToolId(toolId);
+      allow list: if false;
+      allow create: if isValidToolId(toolId)
+        && isValidToolStat(incoming(), toolId)
+        && incoming().views == 1;
+      allow update: if isValidToolStat(incoming(), toolId)
+        && isValidToolId(toolId)
+        && (
+          // Action: IncrementToolView (+1 atomic only, toolId immutable)
+          incoming().diff(existing()).affectedKeys().hasOnly(['views', 'updatedAt'])
+          && incoming().toolId == existing().toolId
+          && incoming().views == existing().views + 1
+        );
+      allow delete: if false;
+    }
+  }
+}

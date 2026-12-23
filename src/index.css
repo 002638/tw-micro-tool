@@ -1,0 +1,278 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Nunito", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", "Noto Sans Thai", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: "Zen Maru Gothic", "Nunito", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  /* Creamy Oat Light Mode */
+  --bg-canvas: #FAF8F5;
+  --bg-card: #FFFFFF;
+  --bg-subtle: #F5F1EB;
+  --bg-pill-bar: rgba(255, 255, 255, 0.94);
+  --border-notebook: #F0ECE6;
+  --border-strong: #E4DDD3;
+  --text-primary: #2D3142;
+  --text-secondary: #6B7280;
+
+  /* 3 Functional Pastel Families */
+  --pastel-peach: #FF8A80;
+  --pastel-peach-soft: #FFF0EE;
+  --pastel-peach-deep: #D94E43;
+  --pastel-apricot: #FFD166;
+  --pastel-apricot-soft: #FFF8E1;
+  --pastel-apricot-deep: #9A6700;
+
+  --pastel-mint: #4ECDC4;
+  --pastel-mint-soft: #E9FAF8;
+  --pastel-mint-deep: #147D75;
+  --pastel-sky: #5BC0EB;
+  --pastel-sky-soft: #EAF7FD;
+  --pastel-sky-deep: #1877A8;
+
+  --pastel-lavender: #A084E8;
+  --pastel-lavender-soft: #F3EEFD;
+  --pastel-lavender-deep: #5E40B8;
+
+  --pastel-strawberry: #FF5964;
+  --pastel-strawberry-soft: #FFECEE;
+  --pastel-strawberry-deep: #C62834;
+
+  /* Soft Tactile Shadows */
+  --shadow-tactile: 0 8px 20px rgba(45, 49, 66, 0.05), 0 2px 0 rgba(45, 49, 66, 0.04);
+  --shadow-tactile-hover: 0 14px 28px rgba(45, 49, 66, 0.08), 0 4px 0 rgba(45, 49, 66, 0.05);
+  --shadow-floating-nav: 0 12px 30px rgba(45, 49, 66, 0.14), 0 2px 0 rgba(45, 49, 66, 0.06);
+}
+
+html.dark {
+  color-scheme: dark;
+  /* Warm Cocoa Pastel Dark Mode */
+  --bg-canvas: #1C1917;
+  --bg-card: #262220;
+  --bg-subtle: #302A27;
+  --bg-pill-bar: rgba(38, 34, 32, 0.94);
+  --border-notebook: #3B3430;
+  --border-strong: #4B423D;
+  --text-primary: #FAF5F0;
+  --text-secondary: #B5ABA2;
+
+  --pastel-peach: #FF9E96;
+  --pastel-peach-soft: #3D2523;
+  --pastel-peach-deep: #FFB4AD;
+  --pastel-apricot: #FFD97D;
+  --pastel-apricot-soft: #3A301B;
+  --pastel-apricot-deep: #FFE299;
+
+  --pastel-mint: #5CD8CF;
+  --pastel-mint-soft: #1B3634;
+  --pastel-mint-deep: #80EAE2;
+  --pastel-sky: #74CDF2;
+  --pastel-sky-soft: #1C313D;
+  --pastel-sky-deep: #9ADDF8;
+
+  --pastel-lavender: #B59DF0;
+  --pastel-lavender-soft: #2D2542;
+  --pastel-lavender-deep: #CCB9F7;
+
+  --pastel-strawberry: #FF757E;
+  --pastel-strawberry-soft: #3E2125;
+  --pastel-strawberry-deep: #FFA0A6;
+
+  --shadow-tactile: 0 8px 22px rgba(0, 0, 0, 0.32), 0 2px 0 rgba(0, 0, 0, 0.28);
+  --shadow-tactile-hover: 0 14px 30px rgba(0, 0, 0, 0.42), 0 4px 0 rgba(0, 0, 0, 0.34);
+  --shadow-floating-nav: 0 14px 32px rgba(0, 0, 0, 0.5), 0 2px 0 rgba(0, 0, 0, 0.35);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    -webkit-tap-highlight-color: transparent;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Senior / High-Readability Large Text Mode */
+html[data-font-scale="large"] {
+  font-size: 115%;
+}
+
+@media (min-width: 640px) {
+  html[data-font-scale="large"] {
+    font-size: 118%;
+  }
+}
+
+html[data-font-scale="large"] body {
+  line-height: 1.65;
+}
+
+/* Pure White High-Contrast Barcode Scanner Zone (invariant in Dark Mode) */
+.barcode-paper {
+  background-color: #ffffff;
+  color: #111827;
+  border: 2px solid #e5e7eb;
+}
+
+/* Soft Tactile Notebook-Outlined Bento Cards (22px + 2px solid #F0ECE6 + hover lift) */
+.bento-card {
+  background-color: var(--bg-card);
+  border: 2px solid var(--border-notebook);
+  border-radius: 22px;
+  box-shadow: var(--shadow-tactile);
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms ease,
+    background-color 200ms ease;
+}
+
+.bento-card:hover {
+  transform: translateY(-3px);
+  box-shadow: var(--shadow-tactile-hover);
+}
+
+.bento-card-static {
+  background-color: var(--bg-card);
+  border: 2px solid var(--border-notebook);
+  border-radius: 22px;
+  box-shadow: var(--shadow-tactile);
+  transition: border-color 200ms ease, background-color 200ms ease, box-shadow 200ms ease;
+}
+
+/* Soft Tactile Pill Buttons with thick pressable bottom lip */
+.tactile-btn {
+  border-radius: 9999px;
+  border-bottom: 3px solid rgba(0, 0, 0, 0.14);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 140ms ease,
+    background-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.tactile-btn:hover:not(:disabled) {
+  filter: brightness(1.03);
+}
+
+.tactile-btn:active:not(:disabled) {
+  transform: translateY(2px);
+  border-bottom-width: 1px;
+}
+
+.tactile-btn-soft {
+  border-radius: 9999px;
+  border: 2px solid var(--border-notebook);
+  border-bottom-width: 3px;
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 160ms ease,
+    border-color 160ms ease;
+}
+
+.tactile-btn-soft:active:not(:disabled) {
+  transform: translateY(2px);
+  border-bottom-width: 2px;
+}
+
+/* Tactile Form Inputs (>= 48px height on mobile & desktop) */
+.tactile-input {
+  min-height: 48px;
+  border-radius: 16px;
+  border: 2px solid var(--border-notebook);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  transition: border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
+}
+
+.tactile-input:focus {
+  outline: none;
+  background-color: var(--bg-card);
+  border-color: var(--pastel-mint);
+  box-shadow: 0 0 0 3px rgba(78, 205, 196, 0.22);
+}
+
+.tactile-input-peach:focus {
+  outline: none;
+  background-color: var(--bg-card);
+  border-color: var(--pastel-peach);
+  box-shadow: 0 0 0 3px rgba(255, 138, 128, 0.22);
+}
+
+.tactile-input-lavender:focus {
+  outline: none;
+  background-color: var(--bg-card);
+  border-color: var(--pastel-lavender);
+  box-shadow: 0 0 0 3px rgba(160, 132, 232, 0.24);
+}
+
+.tactile-input-strawberry:focus {
+  outline: none;
+  background-color: var(--bg-card);
+  border-color: var(--pastel-strawberry);
+  box-shadow: 0 0 0 3px rgba(255, 89, 100, 0.22);
+}
+
+/* Sidebar icon hover elastic spring */
+.sidebar-nav-item:hover .sidebar-icon-badge {
+  transform: scale(1.06);
+}
+
+.sidebar-icon-badge {
+  transition: transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* Floating Toast animation */
+@keyframes toastPopIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-12px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-toast-pop {
+  animation: toastPopIn 220ms cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

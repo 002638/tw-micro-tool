@@ -1,0 +1,6 @@
+{
+  "name": "台灣日常生活微工具",
+  "description": "專為台灣人設計的純前端實用小工具箱，首發提供聚餐團購一鍵分帳計算機與 LINE 收款訊息產生器，支援銀行代碼記憶與外送運費折扣分攤。",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
