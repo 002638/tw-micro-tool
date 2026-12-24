@@ -5,8 +5,14 @@ import {
   stripProtocolForDisplay,
 } from '../data/promoKitData';
 import {
+  buildPromoDynamicTimeline,
+  DEFAULT_PROMO_VOICE_SCRIPTS,
+  FiveSceneScripts,
   getActiveCcCue,
   PROMO_SCENE_SLOTS,
+  PromoDynamicTimeline,
+  SceneSpeechAnalysis,
+  SpeechPauseCandidate,
   TimedCcCue,
 } from '../data/promoVoiceData';
 import { LangCode } from '../i18n/types';
@@ -14,7 +20,7 @@ import { encodeCode39 } from './code39';
 
 export const PROMO_VIDEO_WIDTH = 1080;
 export const PROMO_VIDEO_HEIGHT = 1920;
-export const PROMO_VIDEO_DURATION_SEC = 30;
+export const PROMO_VIDEO_DURATION_SEC = 29;
 export const PROMO_VIDEO_FPS = 30;
 
 export interface PromoVideoSceneMeta {
@@ -29,6 +35,8 @@ export const PROMO_VIDEO_SCENES: PromoVideoSceneMeta[] = PROMO_SCENE_SLOTS;
 const DISPLAY_FONT = '"Zen Maru Gothic", "Nunito", "Noto Sans TC", "Noto Sans Thai", sans-serif';
 const BODY_FONT = '"Nunito", "Noto Sans TC", "Noto Sans Thai", sans-serif';
 const MONO_FONT = '"JetBrains Mono", ui-monospace, monospace';
+
+const FALLBACK_TIMELINE = buildPromoDynamicTimeline(DEFAULT_PROMO_VOICE_SCRIPTS['zh-TW']);
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
@@ -132,6 +140,208 @@ export async function createPromoQrImage(siteUrl: string): Promise<HTMLCanvasEle
   return qrCanvas;
 }
 
+// ============================================================================
+// PCM Waveform Speech Analyzer (Silence Trim + Pause Valley Detection)
+// ============================================================================
+
+const speechAnalysisCache = new WeakMap<ArrayBuffer, SceneSpeechAnalysis>();
+
+/**
+ * Analyzes a decoded AudioBuffer's RMS amplitude envelope to locate:
+ * - True active speech start & end (removing dead leading/trailing silence)
+ * - Natural mid-sentence breathing pauses / low-energy valleys for exact CC clause splits
+ */
+export function analyzeAudioBufferSpeech(buffer: AudioBuffer): SceneSpeechAnalysis {
+  const rawDurationSec = buffer.duration;
+  const sr = buffer.sampleRate;
+  const data = buffer.getChannelData(0);
+
+  const hopSamples = Math.max(1, Math.floor(sr * 0.01)); // 10ms hop
+  const winSamples = Math.max(hopSamples, Math.floor(sr * 0.02)); // 20ms RMS window
+  const frameCount = Math.max(1, Math.floor((data.length - winSamples) / hopSamples) + 1);
+  const rms = new Float32Array(frameCount);
+
+  let peakRms = 0;
+  for (let f = 0; f < frameCount; f += 1) {
+    const start = f * hopSamples;
+    const end = Math.min(data.length, start + winSamples);
+    let sumSq = 0;
+    for (let s = start; s < end; s += 1) {
+      const v = data[s];
+      sumSq += v * v;
+    }
+    const val = Math.sqrt(sumSq / Math.max(1, end - start));
+    rms[f] = val;
+    if (val > peakRms) peakRms = val;
+  }
+
+  if (peakRms < 0.002 || rawDurationSec < 0.2) {
+    return {
+      rawDurationSec,
+      trimStartSec: 0,
+      trimEndSec: rawDurationSec,
+      activeDurationSec: rawDurationSec,
+      pauses: [],
+    };
+  }
+
+  // Estimate noise floor from 15th percentile of RMS frames
+  const sorted = Array.from(rms).sort((a, b) => a - b);
+  const noiseFloor = sorted[Math.floor(sorted.length * 0.15)] ?? 0;
+
+  const speechThreshold = Math.max(0.008, noiseFloor * 2.8, peakRms * 0.045);
+
+  // Locate first active speech frame (2 consecutive active frames ignores isolated clicks)
+  let firstActiveFrame = 0;
+  for (let f = 0; f < frameCount - 1; f += 1) {
+    if (rms[f] >= speechThreshold && rms[f + 1] >= speechThreshold * 0.85) {
+      firstActiveFrame = f;
+      break;
+    }
+  }
+
+  // Locate last active speech frame
+  let lastActiveFrame = frameCount - 1;
+  for (let f = frameCount - 1; f >= 1; f -= 1) {
+    if (rms[f] >= speechThreshold * 0.85 && rms[f - 1] >= speechThreshold * 0.75) {
+      lastActiveFrame = f;
+      break;
+    }
+  }
+
+  if (lastActiveFrame <= firstActiveFrame) {
+    firstActiveFrame = 0;
+    lastActiveFrame = frameCount - 1;
+  }
+
+  // Keep gentle breath guard before opening consonant and natural room tail after final syllable
+  const trimStartSec = Math.max(0, firstActiveFrame * 0.01 - 0.045);
+  const trimEndSec = Math.min(rawDurationSec, (lastActiveFrame + 1) * 0.01 + 0.095);
+  const activeDurationSec = Math.max(0.25, trimEndSec - trimStartSec);
+
+  // Detect interior breathing pauses / low-energy valleys for accurate 2-clause CC switching
+  const pauseThreshold = Math.max(speechThreshold * 1.45, peakRms * 0.095);
+  const searchStartFrame = Math.min(
+    frameCount - 1,
+    Math.ceil((trimStartSec + Math.min(0.45, activeDurationSec * 0.2)) / 0.01)
+  );
+  const searchEndFrame = Math.max(
+    searchStartFrame,
+    Math.floor((trimEndSec - Math.min(0.45, activeDurationSec * 0.2)) / 0.01)
+  );
+
+  const pauses: SpeechPauseCandidate[] = [];
+  let inDip = false;
+  let dipStart = 0;
+  let dipMinRms = Infinity;
+  let dipMinFrame = 0;
+
+  for (let f = searchStartFrame; f <= searchEndFrame; f += 1) {
+    const low = rms[f] <= pauseThreshold;
+    if (low) {
+      if (!inDip) {
+        inDip = true;
+        dipStart = f;
+        dipMinRms = rms[f];
+        dipMinFrame = f;
+      } else if (rms[f] < dipMinRms) {
+        dipMinRms = rms[f];
+        dipMinFrame = f;
+      }
+    } else if (inDip) {
+      const dipFrames = f - dipStart;
+      // Require >= 70ms dip to distinguish real clause pauses from brief plosive stop-consonants
+      if (dipFrames >= 7) {
+        const midFrame = (dipStart + f - 1) / 2;
+        const anchorFrame = midFrame * 0.65 + dipMinFrame * 0.35;
+        const depth = clamp01(1 - dipMinRms / Math.max(0.0001, pauseThreshold));
+        pauses.push({
+          timeSec: anchorFrame * 0.01,
+          durationSec: dipFrames * 0.01,
+          depth,
+        });
+      }
+      inDip = false;
+    }
+  }
+
+  return {
+    rawDurationSec,
+    trimStartSec,
+    trimEndSec,
+    activeDurationSec,
+    pauses,
+  };
+}
+
+function getAudioContextCtor(): typeof AudioContext | null {
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext ||
+    null
+  );
+}
+
+/**
+ * Decodes and analyzes up to 5 raw voice clip ArrayBuffers using a WeakMap cache
+ * so repeated timeline updates for unchanged clips resolve in 0ms.
+ */
+export async function analyzeVoiceRawTracks(
+  rawTracks: (ArrayBuffer | null)[]
+): Promise<(SceneSpeechAnalysis | null)[]> {
+  const result: (SceneSpeechAnalysis | null)[] = rawTracks.map((raw) =>
+    raw ? speechAnalysisCache.get(raw) ?? null : null
+  );
+
+  const indicesToDecode: number[] = [];
+  for (let i = 0; i < rawTracks.length; i += 1) {
+    const raw = rawTracks[i];
+    if (raw && raw.byteLength >= 256 && !result[i]) {
+      indicesToDecode.push(i);
+    }
+  }
+
+  if (indicesToDecode.length === 0) {
+    return result;
+  }
+
+  const AudioCtx = getAudioContextCtor();
+  if (!AudioCtx) return result;
+
+  let tempCtx: AudioContext | null = null;
+  try {
+    tempCtx = new AudioCtx();
+    await Promise.all(
+      indicesToDecode.map(async (idx) => {
+        const raw = rawTracks[idx];
+        if (!raw || !tempCtx) return;
+        try {
+          const decoded = await tempCtx.decodeAudioData(raw.slice(0));
+          const analysis = analyzeAudioBufferSpeech(decoded);
+          speechAnalysisCache.set(raw, analysis);
+          result[idx] = analysis;
+        } catch {
+          result[idx] = null;
+        }
+      })
+    );
+  } finally {
+    if (tempCtx) {
+      try {
+        await tempCtx.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  return result;
+}
+
+// ============================================================================
+// Canvas Visual Rendering (Dynamic 5-Scene Vertical 9:16 Video)
+// ============================================================================
+
 function drawPhoneShell(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -231,10 +441,10 @@ function drawDynamicCcSubtitle(
   const W = PROMO_VIDEO_WIDTH;
   const elapsed = Math.max(0, tSec - cue.startSec);
   const remaining = Math.max(0, cue.endSec - tSec);
-  const fadeIn = easeOutCubic(clamp01(elapsed / 0.22));
-  const fadeOut = clamp01(remaining / 0.16);
-  const alpha = Math.min(fadeIn, Math.max(0.25, fadeOut));
-  const slideY = (1 - fadeIn) * 14;
+  const fadeIn = easeOutCubic(clamp01(elapsed / 0.16));
+  const fadeOut = clamp01(remaining / 0.14);
+  const alpha = Math.min(fadeIn, Math.max(0.28, fadeOut));
+  const slideY = (1 - fadeIn) * 12;
 
   const boxX = 64;
   const boxW = W - 128;
@@ -244,24 +454,24 @@ function drawDynamicCcSubtitle(
   ctx.save();
   ctx.globalAlpha = alpha;
 
-  // High-contrast measured dark scrim for WCAG AA+ readability on any frame
-  ctx.shadowColor = 'rgba(28, 25, 23, 0.28)';
+  // Deep espresso high-contrast rounded subtitle plate
+  ctx.save();
+  ctx.shadowColor = 'rgba(22, 24, 34, 0.32)';
   ctx.shadowBlur = 28;
   ctx.shadowOffsetY = 10;
   roundRect(ctx, boxX, boxY, boxW, boxH, 30);
-  ctx.fillStyle = 'rgba(28, 25, 23, 0.90)';
+  ctx.fillStyle = 'rgba(30, 33, 48, 0.93)';
   ctx.fill();
-  ctx.shadowColor = 'transparent';
+  ctx.restore();
 
   roundRect(ctx, boxX, boxY, boxW, boxH, 30);
-  ctx.lineWidth = 2.5;
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255, 209, 102, 0.45)';
   ctx.stroke();
 
-  // Subtle cue progress underline at bottom of CC box
-  const cueDur = Math.max(0.2, cue.endSec - cue.startSec);
-  const cueProgress = clamp01((tSec - cue.startSec) / cueDur);
-  const progW = Math.max(24, (boxW - 72) * cueProgress);
+  // Subtle speech progress accent line along bottom inside edge
+  const cueDur = Math.max(0.3, cue.endSec - cue.startSec);
+  const progW = Math.max(24, (boxW - 72) * clamp01(elapsed / cueDur));
   roundRect(ctx, boxX + 36, boxY + boxH - 12, progW, 5, 2.5);
   ctx.fillStyle = '#FFD166';
   ctx.fill();
@@ -283,10 +493,12 @@ function drawDynamicCcSubtitle(
 export interface DrawPromoFrameOptions {
   showCcSubtitles?: boolean;
   ccCues?: TimedCcCue[];
+  timeline?: PromoDynamicTimeline;
 }
 
 /**
- * Draws any timestamp `tSec` (0..30) of the 9:16 30-second promotional tutorial video onto `ctx`.
+ * Draws any timestamp `tSec` of the 9:16 dynamic promotional tutorial video onto `ctx`.
+ * All 5 scene boundaries and internal animation cues automatically adapt to `timeline`.
  */
 export function drawPromoVideoFrame(
   ctx: CanvasRenderingContext2D,
@@ -300,8 +512,10 @@ export function drawPromoVideoFrame(
   const H = PROMO_VIDEO_HEIGHT;
   const copy = PROMO_VISUAL_COPY[lang];
   const displayUrl = stripProtocolForDisplay(siteUrl);
-  const showCc = Boolean(options?.showCcSubtitles && options?.ccCues && options.ccCues.length > 0);
-  const ccCues = options?.ccCues ?? [];
+  const timeline = options?.timeline ?? FALLBACK_TIMELINE;
+  const ccCues = options?.ccCues ?? timeline.ccCues;
+  const showCc = Boolean(options?.showCcSubtitles && ccCues.length > 0);
+  const scenes = timeline.scenes;
 
   // Base Creamy Oat Background
   ctx.fillStyle = '#FAF8F5';
@@ -325,17 +539,17 @@ export function drawPromoVideoFrame(
   ctx.fill();
   ctx.restore();
 
-  // Top timeline progress bar (clean 5-segment story indicator)
+  // Top timeline progress bar (dynamic 5-segment story indicator)
   const segGap = 12;
   const barW = W - 96;
   const segW = (barW - segGap * 4) / 5;
-  PROMO_VIDEO_SCENES.forEach((scene, i) => {
+  scenes.forEach((scene, i) => {
     const sx = 48 + i * (segW + segGap);
     roundRect(ctx, sx, 46, segW, 10, 5);
     ctx.fillStyle = 'rgba(45, 49, 66, 0.12)';
     ctx.fill();
 
-    const fillRatio = clamp01((tSec - scene.startSec) / (scene.endSec - scene.startSec));
+    const fillRatio = clamp01((tSec - scene.startSec) / Math.max(0.25, scene.durationSec));
     if (fillRatio > 0) {
       roundRect(ctx, sx, 46, Math.max(10, segW * fillRatio), 10, 5);
       ctx.fillStyle = i === 3 ? '#FF5964' : i % 2 === 0 ? '#FF8A80' : '#4ECDC4';
@@ -343,13 +557,23 @@ export function drawPromoVideoFrame(
     }
   });
 
+  // Determine active dynamic scene slot
+  let activeScene = scenes[scenes.length - 1];
+  for (const s of scenes) {
+    if (tSec < s.endSec) {
+      activeScene = s;
+      break;
+    }
+  }
+  const local = Math.max(0, tSec - activeScene.startSec);
+  const p = clamp01(local / Math.max(0.5, activeScene.durationSec));
+
   // =========================================================================
-  // SCENE 1 (0.0s - 4.0s): HOOK — Playful Pastel Bento Pop-in
+  // SCENE 1: HOOK — Playful Pastel Bento Pop-in
   // =========================================================================
-  if (tSec < 4) {
-    const local = tSec;
-    const pop = easeOutBack(clamp01(local / 0.7));
-    const fade = easeOutCubic(clamp01((local - 0.15) / 0.6));
+  if (activeScene.index === 0) {
+    const pop = easeOutBack(clamp01(local / 0.55));
+    const fade = easeOutCubic(clamp01((local - 0.1) / 0.45));
 
     // Big Hero Bento Badge
     ctx.save();
@@ -382,7 +606,7 @@ export function drawPromoVideoFrame(
     const subLines = wrapText(ctx, copy.videoHookSub, W - 130, 2);
     subLines.forEach((l, i) => ctx.fillText(l, W / 2, 816 + i * 46));
 
-    // Animated 6 Bento Tool Preview Cards grid
+    // Animated 6 Bento Tool Preview Cards grid (staggered across opening half of scene)
     const previewItems = [
       { emoji: '🧾', label: '聚餐分帳', bg: '#FFF0EE' },
       { emoji: '💱', label: '多國匯率', bg: '#FFF8E1' },
@@ -394,13 +618,13 @@ export function drawPromoVideoFrame(
     previewItems.forEach((item, idx) => {
       const col = idx % 2;
       const row = Math.floor(idx / 2);
-      const delay = 0.45 + idx * 0.14;
-      const itemAnim = easeOutBack(clamp01((local - delay) / 0.55));
+      const startP = 0.08 + idx * 0.045;
+      const itemAnim = easeOutBack(clamp01((p - startP) / 0.14));
       const cx = 104 + col * 452;
       const cy = 958 + row * 192;
 
       ctx.save();
-      ctx.globalAlpha = clamp01((local - delay) / 0.25);
+      ctx.globalAlpha = clamp01((p - startP) / 0.08);
       ctx.translate(cx + 210, cy + 80);
       ctx.scale(0.85 + 0.15 * itemAnim, 0.85 + 0.15 * itemAnim);
       drawCard(ctx, -210, -80, 420, 160, 30, '#FFFFFF', '#F0ECE6', 3);
@@ -428,10 +652,9 @@ export function drawPromoVideoFrame(
   }
 
   // =========================================================================
-  // SCENE 2 (4.0s - 10.0s): Bill Splitter + Multi-Currency Remittance
+  // SCENE 2: Bill Splitter + Multi-Currency Remittance
   // =========================================================================
-  if (tSec < 10) {
-    const local = tSec - 4;
+  if (activeScene.index === 1) {
     drawSceneHeaderAndSubtitle(
       ctx,
       copy.videoScene2Tag,
@@ -439,7 +662,7 @@ export function drawPromoVideoFrame(
       copy.videoScene2Caption,
       '#FFF0EE',
       '#D94E43',
-      clamp01(local / 0.6),
+      clamp01(local / 0.5),
       showCc
     );
 
@@ -448,8 +671,8 @@ export function drawPromoVideoFrame(
     roundRect(ctx, phone.ix, phone.iy, phone.iw, phone.ih, 44);
     ctx.clip();
 
-    const billEnter = easeOutCubic(clamp01(local / 0.7));
-    const countRatio = easeOutCubic(clamp01((local - 0.5) / 1.4));
+    const billEnter = easeOutCubic(clamp01(p / 0.14));
+    const countRatio = easeOutCubic(clamp01((p - 0.08) / 0.24));
     const animatedPerPerson = Math.round(465 * countRatio);
 
     drawCard(ctx, phone.ix + 32, phone.iy + 68 + (1 - billEnter) * 40, phone.iw - 64, 510, 32, '#FFFFFF', '#F0ECE6', 3);
@@ -476,23 +699,23 @@ export function drawPromoVideoFrame(
     ctx.fillStyle = '#D94E43';
     ctx.fillText(`NT$ ${animatedPerPerson.toLocaleString('en-US')}`, phone.ix + 86, phone.iy + 306);
 
-    const btnPress = local > 2.1 && local < 2.45 ? 0.95 : 1;
+    const btnPress = p > 0.34 && p < 0.41 ? 0.95 : 1;
     ctx.save();
     ctx.translate(phone.ix + phone.iw / 2, phone.iy + 448);
     ctx.scale(btnPress, btnPress);
     roundRect(ctx, -(phone.iw - 112) / 2, -40, phone.iw - 112, 80, 40);
-    ctx.fillStyle = local >= 2.3 ? '#147D75' : '#4ECDC4';
+    ctx.fillStyle = p >= 0.38 ? '#147D75' : '#4ECDC4';
     ctx.fill();
     ctx.textAlign = 'center';
     ctx.font = `800 28px ${BODY_FONT}`;
-    ctx.fillStyle = local >= 2.3 ? '#FFFFFF' : '#173533';
-    ctx.fillText(local >= 2.3 ? '✓ 已複製 LINE 收款訊息！' : '一鍵複製 LINE 收款訊息 + 圖卡', 0, 2);
+    ctx.fillStyle = p >= 0.38 ? '#FFFFFF' : '#173533';
+    ctx.fillText(p >= 0.38 ? '✓ 已複製 LINE 收款訊息！' : '一鍵複製 LINE 收款訊息 + 圖卡', 0, 2);
     ctx.restore();
 
-    const fxEnter = easeOutBack(clamp01((local - 2.3) / 0.75));
+    const fxEnter = easeOutBack(clamp01((p - 0.4) / 0.16));
     const fxY = phone.iy + 610 + (1 - fxEnter) * 140;
     ctx.save();
-    ctx.globalAlpha = clamp01((local - 2.2) / 0.4);
+    ctx.globalAlpha = clamp01((p - 0.38) / 0.09);
     drawCard(ctx, phone.ix + 32, fxY, phone.iw - 64, 520, 32, '#FFFFFF', '#F0ECE6', 3);
     ctx.textAlign = 'left';
     ctx.font = `800 30px ${DISPLAY_FONT}`;
@@ -539,10 +762,9 @@ export function drawPromoVideoFrame(
   }
 
   // =========================================================================
-  // SCENE 3 (10.0s - 16.0s): Taiwan Converter + Electricity & Overtime
+  // SCENE 3: Taiwan Converter + Electricity & Overtime
   // =========================================================================
-  if (tSec < 16) {
-    const local = tSec - 10;
+  if (activeScene.index === 2) {
     drawSceneHeaderAndSubtitle(
       ctx,
       copy.videoScene3Tag,
@@ -550,7 +772,7 @@ export function drawPromoVideoFrame(
       copy.videoScene3Caption,
       '#E9FAF8',
       '#147D75',
-      clamp01(local / 0.6),
+      clamp01(local / 0.5),
       showCc
     );
 
@@ -559,7 +781,7 @@ export function drawPromoVideoFrame(
     roundRect(ctx, phone.ix, phone.iy, phone.iw, phone.ih, 44);
     ctx.clip();
 
-    const c1 = easeOutCubic(clamp01(local / 0.65));
+    const c1 = easeOutCubic(clamp01(p / 0.13));
     drawCard(ctx, phone.ix + 32, phone.iy + 68 + (1 - c1) * 40, phone.iw - 64, 396, 32, '#FFFFFF', '#B8EDE8', 3);
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
@@ -587,16 +809,16 @@ export function drawPromoVideoFrame(
       ctx.textAlign = 'left';
     });
 
-    const c2 = easeOutCubic(clamp01((local - 1.4) / 0.7));
+    const c2 = easeOutCubic(clamp01((p - 0.24) / 0.14));
     ctx.save();
-    ctx.globalAlpha = clamp01((local - 1.3) / 0.4);
+    ctx.globalAlpha = clamp01((p - 0.22) / 0.08);
     const y2 = phone.iy + 492 + (1 - c2) * 50;
     drawCard(ctx, phone.ix + 32, y2, phone.iw - 64, 306, 32, '#FFFFFF', '#FFD6D2', 3);
     ctx.font = `800 30px ${DISPLAY_FONT}`;
     ctx.fillStyle = '#D94E43';
     ctx.fillText('⚡ 租屋電費 vs 台電級距', phone.ix + 64, y2 + 54);
 
-    const barProgress = easeOutCubic(clamp01((local - 1.9) / 1.1));
+    const barProgress = easeOutCubic(clamp01((p - 0.32) / 0.2));
     ctx.font = `700 24px ${BODY_FONT}`;
     ctx.fillStyle = '#4B5563';
     ctx.fillText('房東 $5.5 / 度（220 度）', phone.ix + 64, y2 + 114);
@@ -622,9 +844,9 @@ export function drawPromoVideoFrame(
     ctx.textAlign = 'left';
     ctx.restore();
 
-    const c3 = easeOutBack(clamp01((local - 2.9) / 0.7));
+    const c3 = easeOutBack(clamp01((p - 0.5) / 0.14));
     ctx.save();
-    ctx.globalAlpha = clamp01((local - 2.8) / 0.4);
+    ctx.globalAlpha = clamp01((p - 0.48) / 0.08);
     const y3 = phone.iy + 826 + (1 - c3) * 60;
     drawCard(ctx, phone.ix + 32, y3, phone.iw - 64, 304, 32, '#FFFFFF', '#FFE39A', 3);
     ctx.font = `800 30px ${DISPLAY_FONT}`;
@@ -647,10 +869,9 @@ export function drawPromoVideoFrame(
   }
 
   // =========================================================================
-  // SCENE 4 (16.0s - 23.0s): E-Invoice Barcode + 1955 Full-Screen Big Card
+  // SCENE 4: E-Invoice Barcode + 1955 Full-Screen Big Card
   // =========================================================================
-  if (tSec < 23) {
-    const local = tSec - 16;
+  if (activeScene.index === 3) {
     drawSceneHeaderAndSubtitle(
       ctx,
       copy.videoScene4Tag,
@@ -658,7 +879,7 @@ export function drawPromoVideoFrame(
       copy.videoScene4Caption,
       '#FFECEE',
       '#C62834',
-      clamp01(local / 0.6),
+      clamp01(local / 0.5),
       showCc
     );
 
@@ -667,7 +888,7 @@ export function drawPromoVideoFrame(
     roundRect(ctx, phone.ix, phone.iy, phone.iw, phone.ih, 44);
     ctx.clip();
 
-    const barEnter = easeOutCubic(clamp01(local / 0.65));
+    const barEnter = easeOutCubic(clamp01(p / 0.12));
     drawCard(ctx, phone.ix + 32, phone.iy + 68 + (1 - barEnter) * 40, phone.iw - 64, 420, 32, '#FFFFFF', '#4ECDC4', 4);
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
@@ -702,10 +923,10 @@ export function drawPromoVideoFrame(
     ctx.fillStyle = '#111827';
     ctx.fillText(code, phone.ix + phone.iw / 2, phone.iy + 388);
 
-    const cardEnter = easeOutBack(clamp01((local - 1.8) / 0.75));
+    const cardEnter = easeOutBack(clamp01((p - 0.3) / 0.14));
     const cardY = phone.iy + 518 + (1 - cardEnter) * 100;
     ctx.save();
-    ctx.globalAlpha = clamp01((local - 1.7) / 0.4);
+    ctx.globalAlpha = clamp01((p - 0.28) / 0.08);
     drawCard(ctx, phone.ix + 32, cardY, phone.iw - 64, 616, 36, '#2D3142', '#FF5964', 5);
 
     const nums = ['110 報警', '119 救護', '1955 移工專線'];
@@ -719,7 +940,7 @@ export function drawPromoVideoFrame(
       ctx.fillText(n, nx + 103, cardY + 68);
     });
 
-    const showSecondCard = local > 4.2;
+    const showSecondCard = p > 0.64;
     ctx.font = `700 24px ${BODY_FONT}`;
     ctx.fillStyle = '#FFD166';
     ctx.fillText(
@@ -766,16 +987,14 @@ export function drawPromoVideoFrame(
   }
 
   // =========================================================================
-  // SCENE 5 (23.0s - 30.0s): PWA Offline + Real Scannable QR Code + CTA
+  // SCENE 5: PWA Offline + Real Scannable QR Code + CTA
   // =========================================================================
-  const local = tSec - 23;
-  const pop = easeOutBack(clamp01(local / 0.75));
-  const qrPop = easeOutBack(clamp01((local - 0.35) / 0.75));
+  const pop = easeOutBack(clamp01(local / 0.6));
+  const qrPop = easeOutBack(clamp01((local - 0.25) / 0.6));
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  // Top Bento Icon + Headline (compact vertical rhythm when CC is visible)
   ctx.save();
   ctx.translate(W / 2, 206);
   ctx.scale(pop, pop);
@@ -835,16 +1054,8 @@ export function drawPromoVideoFrame(
 }
 
 // ============================================================================
-// Web Audio Scheduling (Auto-Ducked Gentle BGM + 5-Scene Sweet Female Voices)
+// Web Audio Scheduling (1.0x Natural Trimmed Voices + Auto-Ducked Gentle BGM)
 // ============================================================================
-
-function getAudioContextCtor(): typeof AudioContext | null {
-  return (
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext ||
-    null
-  );
-}
 
 async function decodeVoiceRawBuffers(
   audioCtx: AudioContext,
@@ -854,7 +1065,6 @@ async function decodeVoiceRawBuffers(
     rawTracks.map(async (raw) => {
       if (!raw || raw.byteLength < 256) return null;
       try {
-        // Clone ArrayBuffer because decodeAudioData detaches its input
         return await audioCtx.decodeAudioData(raw.slice(0));
       } catch {
         return null;
@@ -913,52 +1123,74 @@ function scheduleGentleBgm(
   return startedOscs;
 }
 
+/**
+ * Schedules all 5 sweet female voice clips at exact 1.0x natural speed using
+ * the dynamic timeline's trimmed start/duration windows (zero speed-up, zero truncation).
+ */
 function scheduleVoiceClips(
   audioCtx: AudioContext,
   targetNode: AudioNode,
   decodedBuffers: (AudioBuffer | null)[],
+  timeline: PromoDynamicTimeline,
   fromSec: number,
   voiceGainLevel: number,
   anchorAudioTime: number
 ): AudioBufferSourceNode[] {
-  const voiceGain = audioCtx.createGain();
-  voiceGain.gain.value = Math.max(0.01, voiceGainLevel);
-  voiceGain.connect(targetNode);
+  const voiceMasterGain = audioCtx.createGain();
+  voiceMasterGain.gain.value = Math.max(0.01, voiceGainLevel);
+  voiceMasterGain.connect(targetNode);
 
   const startedSources: AudioBufferSourceNode[] = [];
 
-  PROMO_SCENE_SLOTS.forEach((slot, idx) => {
+  timeline.scenes.forEach((slot, idx) => {
     const buffer = decodedBuffers[idx];
     if (!buffer) return;
 
-    const clipStartOnTimeline = slot.startSec + 0.14;
-    const maxSlotDur = Math.max(1.2, slot.endSec - slot.startSec - 0.26);
+    const trimOffset = Math.max(0, Math.min(buffer.duration - 0.05, slot.audioTrimStartSec));
+    const fullPlayDur =
+      slot.hasRealVoice && slot.audioTrimDurationSec > 0.1
+        ? Math.min(buffer.duration - trimOffset, slot.audioTrimDurationSec)
+        : Math.max(0.1, buffer.duration - trimOffset);
 
-    // Gently speed up only if a custom edited line slightly exceeds the scene slot
-    const playbackRate =
-      buffer.duration > maxSlotDur ? Math.min(1.22, buffer.duration / maxSlotDur) : 1.0;
-    const effectiveDur = buffer.duration / playbackRate;
-    const clipEndOnTimeline = Math.min(slot.endSec - 0.04, clipStartOnTimeline + effectiveDur);
+    const clipStartOnTimeline = slot.voiceStartSec;
+    const clipEndOnTimeline = clipStartOnTimeline + fullPlayDur;
 
-    if (fromSec >= clipEndOnTimeline) return;
+    if (fromSec >= clipEndOnTimeline - 0.02) return;
 
     const src = audioCtx.createBufferSource();
     src.buffer = buffer;
-    src.playbackRate.value = playbackRate;
-    src.connect(voiceGain);
+    src.playbackRate.value = 1.0;
+
+    // Gentle 15ms micro-fade envelope on clip boundaries prevents any click/pop
+    const clipGain = audioCtx.createGain();
+    src.connect(clipGain);
+    clipGain.connect(voiceMasterGain);
 
     if (fromSec <= clipStartOnTimeline) {
       const when = anchorAudioTime + (clipStartOnTimeline - fromSec);
-      const maxPlay = Math.max(0.1, clipEndOnTimeline - clipStartOnTimeline);
-      src.start(when, 0, maxPlay * playbackRate);
+      const fadeInEnd = when + Math.min(0.015, fullPlayDur * 0.2);
+      const fadeOutStart = Math.max(fadeInEnd, when + fullPlayDur - 0.02);
+      clipGain.gain.setValueAtTime(0.001, when);
+      clipGain.gain.linearRampToValueAtTime(1.0, fadeInEnd);
+      clipGain.gain.setValueAtTime(1.0, fadeOutStart);
+      clipGain.gain.linearRampToValueAtTime(0.001, when + fullPlayDur);
+      src.start(when, trimOffset, fullPlayDur);
     } else {
       const elapsedIntoClip = fromSec - clipStartOnTimeline;
-      const offsetSec = elapsedIntoClip * playbackRate;
-      const remainingTimeline = Math.max(0.05, clipEndOnTimeline - fromSec);
-      if (offsetSec < buffer.duration) {
-        src.start(anchorAudioTime, offsetSec, remainingTimeline * playbackRate);
+      const startOffset = trimOffset + elapsedIntoClip;
+      const remainingDur = Math.max(0.04, fullPlayDur - elapsedIntoClip);
+      if (startOffset < buffer.duration - 0.02) {
+        const when = anchorAudioTime;
+        const fadeInEnd = when + Math.min(0.015, remainingDur * 0.25);
+        const fadeOutStart = Math.max(fadeInEnd, when + remainingDur - 0.02);
+        clipGain.gain.setValueAtTime(0.001, when);
+        clipGain.gain.linearRampToValueAtTime(1.0, fadeInEnd);
+        clipGain.gain.setValueAtTime(1.0, fadeOutStart);
+        clipGain.gain.linearRampToValueAtTime(0.001, when + remainingDur);
+        src.start(when, startOffset, remainingDur);
       }
     }
+
     startedSources.push(src);
   });
 
@@ -972,10 +1204,12 @@ export interface PreviewAudioStartOptions {
   voiceVolume: number;
   musicVolume: number;
   voiceRawTracks: (ArrayBuffer | null)[];
+  timeline: PromoDynamicTimeline;
 }
 
 /**
- * Synchronized live preview audio controller (sweet female narration + auto-ducked pastel BGM).
+ * Master-clock synchronized live preview audio controller.
+ * Decodes all tracks BEFORE starting playback and exposes `getCurrentTimeSec()` locked to AudioContext.currentTime.
  */
 export class PromoPreviewAudioController {
   private audioCtx: AudioContext | null = null;
@@ -983,14 +1217,26 @@ export class PromoPreviewAudioController {
   private activeSources: AudioBufferSourceNode[] = [];
   private generationToken = 0;
 
-  async start(opts: PreviewAudioStartOptions): Promise<void> {
+  private anchorAudioTime = 0;
+  private startTimelineSec = 0;
+  private fallbackStartPerfMs = 0;
+  private hasAudioClock = false;
+  private running = false;
+
+  async start(opts: PreviewAudioStartOptions): Promise<boolean> {
     this.stop();
-    if (!opts.withVoice && !opts.withMusic) return;
+    const myToken = ++this.generationToken;
+
+    this.startTimelineSec = Math.max(0, opts.fromSec);
+    this.fallbackStartPerfMs = performance.now();
+    this.hasAudioClock = false;
 
     const AudioCtx = getAudioContextCtor();
-    if (!AudioCtx) return;
+    if ((!opts.withVoice && !opts.withMusic) || !AudioCtx) {
+      this.running = true;
+      return true;
+    }
 
-    const myToken = ++this.generationToken;
     const ctx = new AudioCtx();
     this.audioCtx = ctx;
 
@@ -1006,20 +1252,27 @@ export class PromoPreviewAudioController {
       ? await decodeVoiceRawBuffers(ctx, opts.voiceRawTracks)
       : [null, null, null, null, null];
 
-    // Abort if stopped/restarted while decoding
+    // Abort if stopped or restarted while decoding
     if (myToken !== this.generationToken || this.audioCtx !== ctx) {
       try {
         await ctx.close();
       } catch {
         // Ignore
       }
-      return;
+      return false;
     }
 
     const hasAnyVoice = decodedVoices.some((b) => b !== null);
     if (!hasAnyVoice && !opts.withMusic) {
-      this.stop();
-      return;
+      try {
+        await ctx.close();
+      } catch {
+        // Ignore
+      }
+      this.audioCtx = null;
+      this.fallbackStartPerfMs = performance.now();
+      this.running = true;
+      return true;
     }
 
     const compressor = ctx.createDynamicsCompressor();
@@ -1028,16 +1281,19 @@ export class PromoPreviewAudioController {
     compressor.ratio.value = 3;
     compressor.connect(ctx.destination);
 
-    const anchor = ctx.currentTime + 0.04;
+    // Anchor audio clock slightly ahead for glitch-free frame-0 lock
+    const anchor = ctx.currentTime + 0.045;
+    this.anchorAudioTime = anchor;
+    this.hasAudioClock = true;
+    this.running = true;
 
     if (opts.withMusic) {
-      // Auto-duck background music whenever sweet female narration is active
-      const duckedBase = hasAnyVoice ? 0.05 : 0.14;
+      const duckedBase = hasAnyVoice ? 0.048 : 0.14;
       this.activeOscs = scheduleGentleBgm(
         ctx,
         compressor,
         opts.fromSec,
-        PROMO_VIDEO_DURATION_SEC + 0.2,
+        opts.timeline.totalDurationSec + 0.3,
         duckedBase * Math.max(0.05, opts.musicVolume),
         anchor
       );
@@ -1048,15 +1304,32 @@ export class PromoPreviewAudioController {
         ctx,
         compressor,
         decodedVoices,
+        opts.timeline,
         opts.fromSec,
         0.96 * Math.max(0.1, opts.voiceVolume),
         anchor
       );
     }
+
+    return true;
+  }
+
+  /**
+   * Returns exact current timeline position driven by the Web Audio hardware clock.
+   */
+  getCurrentTimeSec(): number {
+    if (!this.running) return this.startTimelineSec;
+    if (this.hasAudioClock && this.audioCtx) {
+      return this.startTimelineSec + Math.max(0, this.audioCtx.currentTime - this.anchorAudioTime);
+    }
+    return this.startTimelineSec + Math.max(0, (performance.now() - this.fallbackStartPerfMs) / 1000);
   }
 
   stop(): void {
     this.generationToken += 1;
+    this.running = false;
+    this.hasAudioClock = false;
+
     this.activeOscs.forEach((osc) => {
       try {
         osc.stop();
@@ -1107,14 +1380,15 @@ export function pickSupportedVideoMimeType(): { mimeType: string; extension: 'mp
 export interface RecordPromoVideoOptions {
   lang: LangCode;
   siteUrl: string;
+  scripts: FiveSceneScripts;
   withMusic: boolean;
   withVoice: boolean;
   voiceVolume: number;
   musicVolume: number;
   voiceRawTracks: (ArrayBuffer | null)[];
   showCcSubtitles: boolean;
-  ccCues: TimedCcCue[];
-  onProgress: (progressRatio: number, currentSec: number) => void;
+  timeline?: PromoDynamicTimeline;
+  onProgress: (progressRatio: number, currentSec: number, totalDurationSec: number) => void;
   signal?: AbortSignal;
 }
 
@@ -1122,11 +1396,14 @@ export interface RecordPromoVideoResult {
   blob: Blob;
   extension: 'mp4' | 'webm';
   mimeType: string;
+  durationSec: number;
+  timeline: PromoDynamicTimeline;
 }
 
 /**
- * Records a full 1080x1920 @ 30fps, 30-second promotional tutorial video with sweet female narration,
- * auto-ducked pastel BGM, and synchronized dynamic CC subtitles.
+ * Records a full 1080x1920 @ 30fps vertical promotional tutorial video whose duration,
+ * scene transitions, dynamic CC subtitles, and 1.0x sweet female voice tracks are locked
+ * to the exact same Web Audio master clock.
  */
 export async function recordPromoVideo30s(
   options: RecordPromoVideoOptions
@@ -1146,20 +1423,15 @@ export async function recordPromoVideo30s(
     throw new Error('CANVAS_CONTEXT_UNAVAILABLE');
   }
 
-  const frameOpts: DrawPromoFrameOptions = {
-    showCcSubtitles: options.showCcSubtitles,
-    ccCues: options.ccCues,
-  };
-
-  drawPromoVideoFrame(ctx, 0, options.lang, options.siteUrl, qrCanvas, frameOpts);
-
-  const videoStream = canvas.captureStream(PROMO_VIDEO_FPS);
-
-  // Build unified broadcast-balanced Web Audio master bus (voice + auto-ducked BGM)
+  // Decode voice tracks & build authoritative waveform-synced timeline before recording starts
   let recordAudioCtx: AudioContext | null = null;
   let audioStream: MediaStream | null = null;
+  let audioAnchorTime = 0;
+  let useAudioMasterClock = false;
+
   const AudioCtx = getAudioContextCtor();
   const wantsAnyAudio = options.withMusic || options.withVoice;
+  let decodedVoices: (AudioBuffer | null)[] = [null, null, null, null, null];
 
   if (wantsAnyAudio && AudioCtx) {
     recordAudioCtx = new AudioCtx();
@@ -1171,53 +1443,82 @@ export async function recordPromoVideo30s(
       // Ignore
     }
 
-    const decodedVoices = options.withVoice
-      ? await decodeVoiceRawBuffers(recordAudioCtx, options.voiceRawTracks)
-      : [null, null, null, null, null];
-    const hasAnyVoice = decodedVoices.some((b) => b !== null);
-
-    if (hasAnyVoice || options.withMusic) {
-      const dest = recordAudioCtx.createMediaStreamDestination();
-      const compressor = recordAudioCtx.createDynamicsCompressor();
-      compressor.threshold.value = -15;
-      compressor.knee.value = 18;
-      compressor.ratio.value = 3.2;
-      compressor.connect(dest);
-
-      const anchor = recordAudioCtx.currentTime + 0.08;
-
-      if (options.withMusic) {
-        const duckedBase = hasAnyVoice ? 0.05 : 0.14;
-        scheduleGentleBgm(
-          recordAudioCtx,
-          compressor,
-          0,
-          PROMO_VIDEO_DURATION_SEC + 0.5,
-          duckedBase * Math.max(0.05, options.musicVolume),
-          anchor
-        );
-      }
-
-      if (hasAnyVoice) {
-        scheduleVoiceClips(
-          recordAudioCtx,
-          compressor,
-          decodedVoices,
-          0,
-          0.98 * Math.max(0.1, options.voiceVolume),
-          anchor
-        );
-      }
-
-      audioStream = dest.stream;
-    } else {
-      try {
-        await recordAudioCtx.close();
-      } catch {
-        // Ignore
-      }
-      recordAudioCtx = null;
+    if (options.withVoice) {
+      decodedVoices = await decodeVoiceRawBuffers(recordAudioCtx, options.voiceRawTracks);
     }
+  }
+
+  const decodedAnalyses: (SceneSpeechAnalysis | null)[] = decodedVoices.map((buf, idx) => {
+    if (!buf) return null;
+    const raw = options.voiceRawTracks[idx];
+    const cached = raw ? speechAnalysisCache.get(raw) : undefined;
+    if (cached) return cached;
+    const analyzed = analyzeAudioBufferSpeech(buf);
+    if (raw) speechAnalysisCache.set(raw, analyzed);
+    return analyzed;
+  });
+
+  const activeTimeline =
+    options.withVoice && decodedAnalyses.some((a) => a !== null)
+      ? buildPromoDynamicTimeline(options.scripts, decodedAnalyses)
+      : options.timeline ?? buildPromoDynamicTimeline(options.scripts);
+
+  const totalDurationSec = activeTimeline.totalDurationSec;
+
+  const frameOpts: DrawPromoFrameOptions = {
+    showCcSubtitles: options.showCcSubtitles,
+    ccCues: activeTimeline.ccCues,
+    timeline: activeTimeline,
+  };
+
+  drawPromoVideoFrame(ctx, 0, options.lang, options.siteUrl, qrCanvas, frameOpts);
+
+  const videoStream = canvas.captureStream(PROMO_VIDEO_FPS);
+
+  const hasAnyVoice = decodedVoices.some((b) => b !== null);
+  if (recordAudioCtx && (hasAnyVoice || options.withMusic)) {
+    const dest = recordAudioCtx.createMediaStreamDestination();
+    const compressor = recordAudioCtx.createDynamicsCompressor();
+    compressor.threshold.value = -15;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 3.2;
+    compressor.connect(dest);
+
+    audioAnchorTime = recordAudioCtx.currentTime + 0.08;
+    useAudioMasterClock = true;
+
+    if (options.withMusic) {
+      const duckedBase = hasAnyVoice ? 0.048 : 0.14;
+      scheduleGentleBgm(
+        recordAudioCtx,
+        compressor,
+        0,
+        totalDurationSec + 0.4,
+        duckedBase * Math.max(0.05, options.musicVolume),
+        audioAnchorTime
+      );
+    }
+
+    if (hasAnyVoice) {
+      scheduleVoiceClips(
+        recordAudioCtx,
+        compressor,
+        decodedVoices,
+        activeTimeline,
+        0,
+        0.98 * Math.max(0.1, options.voiceVolume),
+        audioAnchorTime
+      );
+    }
+
+    audioStream = dest.stream;
+  } else if (recordAudioCtx) {
+    try {
+      await recordAudioCtx.close();
+    } catch {
+      // Ignore
+    }
+    recordAudioCtx = null;
   }
 
   const combinedStream = new MediaStream();
@@ -1239,6 +1540,7 @@ export async function recordPromoVideo30s(
   return new Promise<RecordPromoVideoResult>((resolve, reject) => {
     let rafId = 0;
     let finished = false;
+    let lastMonotonicSec = 0;
 
     const cleanup = () => {
       if (rafId) cancelAnimationFrame(rafId);
@@ -1297,21 +1599,30 @@ export async function recordPromoVideo30s(
         blob,
         extension: mime.includes('mp4') ? 'mp4' : 'webm',
         mimeType: mime,
+        durationSec: totalDurationSec,
+        timeline: activeTimeline,
       });
     };
 
     recorder.start(250);
-    const startMs = performance.now();
+    const fallbackStartMs = performance.now();
 
     const tick = (nowMs: number) => {
       if (finished) return;
-      const elapsedSec = (nowMs - startMs) / 1000;
-      const clampedSec = Math.min(PROMO_VIDEO_DURATION_SEC, elapsedSec);
+
+      const rawSec =
+        useAudioMasterClock && recordAudioCtx
+          ? Math.max(0, recordAudioCtx.currentTime - audioAnchorTime)
+          : (nowMs - fallbackStartMs) / 1000;
+
+      // Guard monotonicity so MediaRecorder frames never step backward
+      lastMonotonicSec = Math.max(lastMonotonicSec, rawSec);
+      const clampedSec = Math.min(totalDurationSec, lastMonotonicSec);
 
       drawPromoVideoFrame(ctx, clampedSec, options.lang, options.siteUrl, qrCanvas, frameOpts);
-      options.onProgress(clampedSec / PROMO_VIDEO_DURATION_SEC, clampedSec);
+      options.onProgress(clampedSec / totalDurationSec, clampedSec, totalDurationSec);
 
-      if (elapsedSec >= PROMO_VIDEO_DURATION_SEC) {
+      if (lastMonotonicSec >= totalDurationSec) {
         if (recorder.state !== 'inactive') {
           recorder.stop();
         }
@@ -1323,3 +1634,5 @@ export async function recordPromoVideo30s(
     rafId = requestAnimationFrame(tick);
   });
 }
+
+export const recordPromoVideo = recordPromoVideo30s;

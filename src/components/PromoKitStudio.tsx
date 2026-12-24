@@ -31,12 +31,16 @@ import {
   PROMO_VISUAL_COPY,
 } from '../data/promoKitData';
 import {
+  buildPromoDynamicTimeline,
   buildPromoSrtContent,
-  buildTimedCcCues,
+  buildPromoSrtFromCues,
   DEFAULT_PROMO_VOICE_SCRIPTS,
   FiveSceneScripts,
+  LEGACY_PROMO_VOICE_SCRIPTS_V1,
   PROMO_VOICE_STYLE_OPTIONS,
+  PromoDynamicTimeline,
   PromoVoiceStyleId,
+  SceneSpeechAnalysis,
 } from '../data/promoVoiceData';
 import { useI18n } from '../i18n/I18nContext';
 import { LangCode } from '../i18n/types';
@@ -53,12 +57,11 @@ import {
   renderPromoGraphicDataUrl,
 } from '../utils/promoGraphicsCanvas';
 import {
+  analyzeVoiceRawTracks,
   createPromoQrImage,
   drawPromoVideoFrame,
   pickSupportedVideoMimeType,
-  PROMO_VIDEO_DURATION_SEC,
   PROMO_VIDEO_HEIGHT,
-  PROMO_VIDEO_SCENES,
   PROMO_VIDEO_WIDTH,
   PromoPreviewAudioController,
   recordPromoVideo30s,
@@ -66,7 +69,8 @@ import {
 
 type PromoTab = 'posts' | 'graphics' | 'video';
 
-const SCRIPT_STORAGE_KEY = 'tw-promo-voice-scripts-v1';
+const SCRIPT_STORAGE_KEY_V2 = 'tw-promo-voice-scripts-v2';
+const SCRIPT_STORAGE_KEY_V1 = 'tw-promo-voice-scripts-v1';
 
 const STUDIO_LANGS: { code: LangCode; label: string; short: string }[] = [
   { code: 'zh-TW', label: '繁體中文', short: '繁中' },
@@ -87,15 +91,33 @@ function loadSavedScripts(): Record<LangCode, FiveSceneScripts> {
     th: [...DEFAULT_PROMO_VOICE_SCRIPTS.th] as FiveSceneScripts,
   };
   try {
-    const raw = window.localStorage.getItem(SCRIPT_STORAGE_KEY);
-    if (!raw) return base;
-    const parsed = JSON.parse(raw) as Partial<Record<LangCode, unknown>>;
-    (Object.keys(base) as LangCode[]).forEach((lang) => {
-      const val = parsed[lang];
-      if (Array.isArray(val) && val.length === 5 && val.every((x) => typeof x === 'string')) {
-        base[lang] = val as FiveSceneScripts;
-      }
-    });
+    const rawV2 = window.localStorage.getItem(SCRIPT_STORAGE_KEY_V2);
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2) as Partial<Record<LangCode, unknown>>;
+      (Object.keys(base) as LangCode[]).forEach((lang) => {
+        const val = parsed[lang];
+        if (Array.isArray(val) && val.length === 5 && val.every((x) => typeof x === 'string')) {
+          base[lang] = val as FiveSceneScripts;
+        }
+      });
+      return base;
+    }
+
+    // Smoothly migrate v1 storage: keep user-edited custom lines, upgrade untouched v1 defaults to tighter v2
+    const rawV1 = window.localStorage.getItem(SCRIPT_STORAGE_KEY_V1);
+    if (rawV1) {
+      const parsedV1 = JSON.parse(rawV1) as Partial<Record<LangCode, unknown>>;
+      (Object.keys(base) as LangCode[]).forEach((lang) => {
+        const val = parsedV1[lang];
+        if (Array.isArray(val) && val.length === 5 && val.every((x) => typeof x === 'string')) {
+          const legacyDefaults = LEGACY_PROMO_VOICE_SCRIPTS_V1[lang];
+          const upgraded = val.map((line, idx) =>
+            line.trim() === legacyDefaults[idx].trim() ? base[lang][idx] : line
+          ) as FiveSceneScripts;
+          base[lang] = upgraded;
+        }
+      });
+    }
   } catch {
     // Ignore storage errors
   }
@@ -142,9 +164,12 @@ function triggerDownloadTextFile(content: string, filename: string, mime = 'text
   window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
-function formatClock(sec: number): string {
-  const clamped = Math.max(0, Math.min(PROMO_VIDEO_DURATION_SEC, Math.floor(sec)));
-  return `00:${String(clamped).padStart(2, '0')}`;
+function formatClock(sec: number, maxSec?: number): string {
+  const upper = maxSec !== undefined ? Math.max(0, maxSec) : Number.POSITIVE_INFINITY;
+  const clamped = Math.max(0, Math.min(upper, Math.round(sec)));
+  const mins = Math.floor(clamped / 60);
+  const rem = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
 interface PromoKitStudioProps {
@@ -183,10 +208,17 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
   const [voiceStyle, setVoiceStyle] = useState<PromoVoiceStyleId>('bright-sweet');
   const [scriptsByLang, setScriptsByLang] = useState<Record<LangCode, FiveSceneScripts>>(loadSavedScripts);
 
-  // Automatic AI Voice Synthesis state
+  // Automatic AI Voice Synthesis & Waveform Analysis state
   const [ttsAvailable, setTtsAvailable] = useState<boolean>(false);
   const [ttsChecked, setTtsChecked] = useState<boolean>(false);
   const [voiceTracks, setVoiceTracks] = useState<ResolvedSceneVoiceTrack[]>([]);
+  const [voiceAnalyses, setVoiceAnalyses] = useState<(SceneSpeechAnalysis | null)[]>([
+    null,
+    null,
+    null,
+    null,
+    null,
+  ]);
   const [autoSynthState, setAutoSynthState] = useState<{
     status: 'idle' | 'checking' | 'generating' | 'ready' | 'error';
     currentScene: number | null;
@@ -206,6 +238,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportProgress, setExportProgress] = useState<number>(0);
   const [exportSec, setExportSec] = useState<number>(0);
+  const [exportTotalSec, setExportTotalSec] = useState<number>(29);
   const exportAbortRef = useRef<AbortController | null>(null);
 
   const normalizedUrl = useMemo(() => normalizePromoSiteUrl(siteUrlInput), [siteUrlInput]);
@@ -219,7 +252,24 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
   const currentScripts = scriptsByLang[studioLang];
   const defaultScripts = DEFAULT_PROMO_VOICE_SCRIPTS[studioLang];
   const currentScriptsKey = useMemo(() => currentScripts.join('\u0001'), [currentScripts]);
-  const ccCues = useMemo(() => buildTimedCcCues(currentScripts), [currentScripts]);
+
+  const rawVoiceBuffers = useMemo(
+    () => [0, 1, 2, 3, 4].map((idx) => voiceTracks.find((tr) => tr.sceneIndex === idx)?.buffer ?? null),
+    [voiceTracks]
+  );
+
+  // Unified audio-driven timeline shared across Canvas, Web Audio, on-screen CC, and .srt
+  const timeline = useMemo(
+    () => buildPromoDynamicTimeline(currentScripts, withVoice ? voiceAnalyses : undefined),
+    [currentScripts, withVoice, voiceAnalyses]
+  );
+  const timelineRef = useRef<PromoDynamicTimeline>(timeline);
+  timelineRef.current = timeline;
+
+  const totalDurationSec = timeline.totalDurationSec;
+  const roundedTotalSec = Math.max(1, Math.round(totalDurationSec));
+  const ccCues = timeline.ccCues;
+
   const videoCaptionText = useMemo(
     () => visualCopy.videoSocialCaption.replace('{{URL}}', normalizedUrl),
     [visualCopy, normalizedUrl]
@@ -235,24 +285,40 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
     [currentScripts, defaultScripts]
   );
 
-  const rawVoiceBuffers = useMemo(
-    () => [0, 1, 2, 3, 4].map((idx) => voiceTracks.find((tr) => tr.sceneIndex === idx)?.buffer ?? null),
-    [voiceTracks]
-  );
-
   const selectedStyleMeta = useMemo(
     () => PROMO_VOICE_STYLE_OPTIONS.find((opt) => opt.id === voiceStyle) ?? PROMO_VOICE_STYLE_OPTIONS[0],
     [voiceStyle]
   );
 
-  // Persist edited scripts locally
+  // Persist edited scripts locally (v2)
   useEffect(() => {
     try {
-      window.localStorage.setItem(SCRIPT_STORAGE_KEY, JSON.stringify(scriptsByLang));
+      window.localStorage.setItem(SCRIPT_STORAGE_KEY_V2, JSON.stringify(scriptsByLang));
     } catch {
       // Ignore storage errors
     }
   }, [scriptsByLang]);
+
+  // Analyze decoded PCM waveform whenever any scene voice buffer changes
+  useEffect(() => {
+    let cancelled = false;
+    void analyzeVoiceRawTracks(rawVoiceBuffers).then((analyses) => {
+      if (!cancelled) {
+        setVoiceAnalyses(analyses);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [rawVoiceBuffers]);
+
+  // Clamp scrubber position cleanly if dynamic duration shrinks
+  useEffect(() => {
+    if (currentSecRef.current > totalDurationSec) {
+      currentSecRef.current = 0;
+      setCurrentSec(0);
+    }
+  }, [totalDurationSec]);
 
   // Check backend AI TTS engine availability once on mount
   useEffect(() => {
@@ -442,9 +508,15 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
           qrCacheRef.current = qrCanvas;
           const ctx = previewCanvasRef.current?.getContext('2d');
           if (ctx) {
-            drawPromoVideoFrame(ctx, currentSecRef.current, studioLang, normalizedUrl, qrCanvas, {
+            const tl = timelineRef.current;
+            const previewSec =
+              !isPlaying && !isExporting && currentSecRef.current === 0
+                ? Math.min(1.1, tl.scenes[0].voiceStartSec + 0.55)
+                : currentSecRef.current;
+            drawPromoVideoFrame(ctx, previewSec, studioLang, normalizedUrl, qrCanvas, {
               showCcSubtitles,
-              ccCues,
+              ccCues: tl.ccCues,
+              timeline: tl,
             });
           }
         }
@@ -455,7 +527,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
     return () => {
       cancelled = true;
     };
-  }, [normalizedUrl, studioLang, showCcSubtitles, ccCues]);
+  }, [normalizedUrl, studioLang, showCcSubtitles, timeline, isPlaying, isExporting]);
 
   // Render all 5 HD promotional PNG graphics when Graphics tab is open or lang/url changes
   useEffect(() => {
@@ -482,16 +554,22 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
     };
   }, [activeTab, studioLang, normalizedUrl]);
 
-  // Live 9:16 Video Canvas Preview Loop
+  // Live 9:16 Video Canvas Preview Loop (driven directly by Web Audio master clock)
   useEffect(() => {
     if (activeTab !== 'video') return;
     const canvas = previewCanvasRef.current;
     const ctx = canvas?.getContext('2d');
     if (!canvas || !ctx) return;
 
-    drawPromoVideoFrame(ctx, currentSecRef.current, studioLang, normalizedUrl, qrCacheRef.current, {
+    const tl = timelineRef.current;
+    const initialSec =
+      !isPlaying && !isExporting && currentSecRef.current === 0
+        ? Math.min(1.1, tl.scenes[0].voiceStartSec + 0.55)
+        : currentSecRef.current;
+    drawPromoVideoFrame(ctx, initialSec, studioLang, normalizedUrl, qrCacheRef.current, {
       showCcSubtitles,
-      ccCues,
+      ccCues: tl.ccCues,
+      timeline: tl,
     });
 
     if (!isPlaying || isExporting) return;
@@ -502,30 +580,44 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
     const step = (now: number) => {
       const dt = (now - lastTs) / 1000;
       lastTs = now;
-      const next = currentSecRef.current + dt;
-      if (next >= PROMO_VIDEO_DURATION_SEC) {
+      const activeTl = timelineRef.current;
+      const next = previewAudioRef.current
+        ? previewAudioRef.current.getCurrentTimeSec()
+        : currentSecRef.current + dt;
+
+      if (next >= activeTl.totalDurationSec) {
         currentSecRef.current = 0;
         setCurrentSec(0);
         setIsPlaying(false);
         stopPreviewAudio();
-        drawPromoVideoFrame(ctx, 0, studioLang, normalizedUrl, qrCacheRef.current, {
-          showCcSubtitles,
-          ccCues,
-        });
+        drawPromoVideoFrame(
+          ctx,
+          Math.min(1.1, activeTl.scenes[0].voiceStartSec + 0.55),
+          studioLang,
+          normalizedUrl,
+          qrCacheRef.current,
+          {
+            showCcSubtitles,
+            ccCues: activeTl.ccCues,
+            timeline: activeTl,
+          }
+        );
         return;
       }
+
       currentSecRef.current = next;
       setCurrentSec(next);
       drawPromoVideoFrame(ctx, next, studioLang, normalizedUrl, qrCacheRef.current, {
         showCcSubtitles,
-        ccCues,
+        ccCues: activeTl.ccCues,
+        timeline: activeTl,
       });
       rafId = requestAnimationFrame(step);
     };
 
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [activeTab, isPlaying, isExporting, studioLang, normalizedUrl, showCcSubtitles, ccCues, stopPreviewAudio]);
+  }, [activeTab, isPlaying, isExporting, studioLang, normalizedUrl, showCcSubtitles, timeline, stopPreviewAudio]);
 
   // Cleanup audio & tasks on unmount
   useEffect(() => {
@@ -545,13 +637,11 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
 
   const startPlaybackFrom = useCallback(
     async (startSec: number) => {
-      const clamped = Math.max(0, Math.min(PROMO_VIDEO_DURATION_SEC - 0.1, startSec));
-      currentSecRef.current = clamped;
-      setCurrentSec(clamped);
+      stopPreviewAudio();
+      setIsPlaying(false);
 
       let activeTracks = rawVoiceBuffers;
       if (withVoice && readyMatchingCount < 5 && ttsAvailable) {
-        // Cancel any debounced background synthesis and immediately finish generating so playback has full voice
         autoSynthAbortRef.current?.abort();
         const ctrl = new AbortController();
         autoSynthAbortRef.current = ctrl;
@@ -559,18 +649,40 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
         if (ctrl.signal.aborted) return;
       }
 
-      setIsPlaying(true);
+      // Compute exact waveform-synced timeline from the final voice tracks BEFORE audio starts
+      const activeAnalyses = withVoice
+        ? await analyzeVoiceRawTracks(activeTracks)
+        : [null, null, null, null, null];
+      if (withVoice) {
+        setVoiceAnalyses(activeAnalyses);
+      }
+      const activeTimeline = buildPromoDynamicTimeline(
+        currentScripts,
+        withVoice ? activeAnalyses : undefined
+      );
+      timelineRef.current = activeTimeline;
+
+      const clamped = Math.max(0, Math.min(activeTimeline.totalDurationSec - 0.1, startSec));
+      currentSecRef.current = clamped;
+      setCurrentSec(clamped);
+
       const audioCtrl = ensureAudioController();
-      void audioCtrl.start({
+      // Await audio decode & hardware clock lock BEFORE starting Canvas RAF loop (zero startup lag!)
+      const started = await audioCtrl.start({
         fromSec: clamped,
         withVoice,
         withMusic,
         voiceVolume,
         musicVolume,
         voiceRawTracks: activeTracks,
+        timeline: activeTimeline,
       });
+      if (!started) return;
+
+      setIsPlaying(true);
     },
     [
+      stopPreviewAudio,
       rawVoiceBuffers,
       withVoice,
       readyMatchingCount,
@@ -591,13 +703,14 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
       stopPreviewAudio();
       setIsPlaying(false);
     } else {
-      const startAt = currentSecRef.current >= PROMO_VIDEO_DURATION_SEC - 0.25 ? 0 : currentSecRef.current;
+      const startAt =
+        currentSecRef.current >= totalDurationSec - 0.25 ? 0 : currentSecRef.current;
       void startPlaybackFrom(startAt);
     }
   };
 
   const handleSeek = (sec: number) => {
-    const clamped = Math.max(0, Math.min(PROMO_VIDEO_DURATION_SEC, sec));
+    const clamped = Math.max(0, Math.min(totalDurationSec, sec));
     currentSecRef.current = clamped;
     setCurrentSec(clamped);
     const ctx = previewCanvasRef.current?.getContext('2d');
@@ -605,6 +718,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
       drawPromoVideoFrame(ctx, clamped, studioLang, normalizedUrl, qrCacheRef.current, {
         showCcSubtitles,
         ccCues,
+        timeline,
       });
     }
     if (isPlaying) {
@@ -658,23 +772,49 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
   };
 
   const handleDownloadCurrentSrt = () => {
-    const srt = buildPromoSrtContent(currentScripts);
-    triggerDownloadTextFile(srt, `tw-micro-tool-30s-${studioLang}.srt`, 'application/x-subrip;charset=utf-8');
-    showToast(`已下載「${visualCopy.langLabel}」CC 字幕檔（.srt）✨`, 'mint');
+    const srt = buildPromoSrtFromCues(timeline.ccCues);
+    triggerDownloadTextFile(
+      srt,
+      `tw-micro-tool-${roundedTotalSec}s-${studioLang}.srt`,
+      'application/x-subrip;charset=utf-8'
+    );
+    showToast(`已下載「${visualCopy.langLabel}」語音同步 CC 字幕檔（.srt）✨`, 'mint');
   };
 
-  const handleDownloadAllSixSrt = () => {
-    STUDIO_LANGS.forEach((item, idx) => {
-      const srt = buildPromoSrtContent(scriptsByLang[item.code]);
+  const handleDownloadAllSixSrt = async () => {
+    for (let idx = 0; idx < STUDIO_LANGS.length; idx += 1) {
+      const item = STUDIO_LANGS[idx];
+      const langScripts = scriptsByLang[item.code];
+      let srt: string;
+      let durLabel = 29;
+      try {
+        const resolved = await resolveLangVoiceTracks(
+          item.code,
+          voiceStyle,
+          langScripts,
+          DEFAULT_PROMO_VOICE_SCRIPTS[item.code]
+        );
+        const buffers = [0, 1, 2, 3, 4].map(
+          (i) => resolved.find((tr) => tr.sceneIndex === i)?.buffer ?? null
+        );
+        const hasAny = buffers.some((b) => b !== null);
+        const analyses = hasAny ? await analyzeVoiceRawTracks(buffers) : undefined;
+        const langTl = buildPromoDynamicTimeline(langScripts, analyses);
+        durLabel = Math.max(1, Math.round(langTl.totalDurationSec));
+        srt = buildPromoSrtFromCues(langTl.ccCues);
+      } catch {
+        srt = buildPromoSrtContent(langScripts);
+      }
+
       window.setTimeout(() => {
         triggerDownloadTextFile(
           srt,
-          `tw-micro-tool-30s-${item.code}.srt`,
+          `tw-micro-tool-${durLabel}s-${item.code}.srt`,
           'application/x-subrip;charset=utf-8'
         );
       }, idx * 240);
-    });
-    showToast('已開始依序下載 6 國語言標準 .srt 字幕包 ✨', 'mint');
+    }
+    showToast('已開始依序下載 6 國語言同步 .srt 字幕包 ✨', 'mint');
   };
 
   const handleGenerateAndDownloadVideo = async () => {
@@ -687,6 +827,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
     setIsExporting(true);
     setExportProgress(0);
     setExportSec(0);
+    setExportTotalSec(totalDurationSec);
 
     try {
       // Step 1: Automatically ensure all 5 sweet female voice clips match the latest script & tone
@@ -704,37 +845,55 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
         }
       }
 
-      // Step 2: Automatically mix voice + auto-ducked BGM + dynamic CC subtitles into 30s 9:16 video
+      // Step 2: Analyze exact waveform timings so video frames, 1.0x voice & CC are locked 1:1
+      const activeAnalyses = withVoice
+        ? await analyzeVoiceRawTracks(activeBuffers)
+        : [null, null, null, null, null];
+      if (withVoice) {
+        setVoiceAnalyses(activeAnalyses);
+      }
+      const activeTimeline = buildPromoDynamicTimeline(
+        currentScripts,
+        withVoice ? activeAnalyses : undefined
+      );
+      timelineRef.current = activeTimeline;
+      setExportTotalSec(activeTimeline.totalDurationSec);
+
+      // Step 3: Record 1080x1920 vertical video driven by unified Web Audio master clock
       const result = await recordPromoVideo30s({
         lang: studioLang,
         siteUrl: normalizedUrl,
+        scripts: currentScripts,
         withMusic,
         withVoice,
         voiceVolume,
         musicVolume,
         voiceRawTracks: activeBuffers,
         showCcSubtitles,
-        ccCues,
+        timeline: activeTimeline,
         signal: controller.signal,
-        onProgress: (ratio, sec) => {
+        onProgress: (ratio, sec, totalDur) => {
           setExportProgress(Math.round(ratio * 100));
           setExportSec(sec);
+          setExportTotalSec(totalDur);
           currentSecRef.current = sec;
           setCurrentSec(sec);
           const ctx = previewCanvasRef.current?.getContext('2d');
           if (ctx) {
             drawPromoVideoFrame(ctx, sec, studioLang, normalizedUrl, qrCacheRef.current, {
               showCcSubtitles,
-              ccCues,
+              ccCues: activeTimeline.ccCues,
+              timeline: activeTimeline,
             });
           }
         },
       });
 
+      const finalSec = Math.max(1, Math.round(result.durationSec));
       const objectUrl = URL.createObjectURL(result.blob);
-      triggerDownloadUrl(objectUrl, `tw-micro-tool-30s-${studioLang}.${result.extension}`);
+      triggerDownloadUrl(objectUrl, `tw-micro-tool-${finalSec}s-${studioLang}.${result.extension}`);
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000);
-      showToast(`30 秒甜美女聲教學短片已自動生成並下載（.${result.extension}）✨`, 'mint');
+      showToast(`${finalSec} 秒音畫同步教學短片已自動生成並下載（.${result.extension}）✨`, 'mint');
     } catch (error) {
       const msg = error instanceof Error ? error.message : '';
       if (msg === 'RECORDING_ABORTED') {
@@ -897,7 +1056,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
               }`}
             >
               <Film className="w-4 h-4" aria-hidden="true" />
-              <span>3. 30 秒甜美女聲教學短片 (9:16)</span>
+              <span>3. 甜美女聲教學短片 (9:16)</span>
             </button>
           </div>
         </section>
@@ -1143,10 +1302,10 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
 
                 {isExporting && (
                   <div className="absolute inset-x-3 top-3 rounded-2xl bg-[#2D3142]/92 text-white px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-extrabold">
-                    <span>
+                    <span className="font-mono tabular-nums">
                       {isAutoGeneratingVoice
                         ? `自動生成女聲 ${autoSynthState.doneCount + 1}/${autoSynthState.totalCount}`
-                        : `輸出短片 ${formatClock(exportSec)} / 00:30`}
+                        : `輸出短片 ${formatClock(exportSec, exportTotalSec)} / ${formatClock(exportTotalSec)}`}
                     </span>
                     <span className="font-mono tabular-nums text-[#FFD166]">{exportProgress}%</span>
                   </div>
@@ -1156,16 +1315,16 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
               {/* Playback Scrubber & Controls */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between text-xs font-mono tabular-nums font-bold text-[var(--text-secondary)]">
-                  <span>{formatClock(currentSec)}</span>
-                  <span>00:30</span>
+                  <span>{formatClock(currentSec, totalDurationSec)}</span>
+                  <span>{formatClock(totalDurationSec)}</span>
                 </div>
                 <input
                   type="range"
                   min={0}
-                  max={PROMO_VIDEO_DURATION_SEC}
+                  max={totalDurationSec}
                   step={0.1}
                   disabled={isExporting}
-                  value={currentSec}
+                  value={Math.min(currentSec, totalDurationSec)}
                   onChange={(e) => handleSeek(Number(e.target.value))}
                   aria-label="影片時間軸"
                   className="w-full accent-[#A084E8] cursor-pointer disabled:opacity-50"
@@ -1230,10 +1389,11 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
               <div className="bento-card-static p-5 space-y-4">
                 <div className="space-y-1">
                   <h2 className="font-display text-lg font-extrabold text-[var(--text-primary)]">
-                    30 秒自動配音教學短片與 CC 字幕（1080×1920）
+                    自動配音教學短片與 CC 字幕（1080×1920 · 約{' '}
+                    <span className="font-mono tabular-nums">{roundedTotalSec}</span> 秒）
                   </h2>
                   <p className="text-xs sm:text-sm font-semibold text-[var(--text-secondary)]">
-                    系統自動依下方旁白腳本生成甜美女聲音軌，與自動降音輕快配樂、高對比動態 CC 字幕直接合成短片，完全免手動錄音。
+                    系統自動依旁白生成甜美女聲，並依真實語音起訖與句中停頓點動態同步換場、畫面 CC 字幕與 .srt，完整播放不截斷也不加速。
                   </p>
                 </div>
 
@@ -1415,7 +1575,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                       <span className="text-[#5E40B8] dark:text-[#CCB9F7]">
                         {isAutoGeneratingVoice
                           ? `正在自動補齊最新甜美女聲音軌（${autoSynthState.doneCount + 1}/${autoSynthState.totalCount}），完成後立即自動合成短片…`
-                          : '正在自動混音並輸出 30 秒高畫質短片，請保持此分頁在前景…'}
+                          : `正在依真實語音主時鐘同步輸出 ${Math.round(exportTotalSec)} 秒高畫質短片，請保持此分頁在前景…`}
                       </span>
                       <span className="font-mono tabular-nums">{exportProgress}%</span>
                     </div>
@@ -1428,7 +1588,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                   </div>
                 )}
 
-                {/* Independent Export CTAs: 30s Video / Single SRT / All 6 SRT */}
+                {/* Independent Export CTAs: Dynamic Video / Single SRT / All 6 SRT */}
                 <div className="flex flex-wrap items-center gap-2.5">
                   {!isExporting ? (
                     <button
@@ -1439,7 +1599,9 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                     >
                       <Download className="w-4 h-4" aria-hidden="true" />
                       <span>
-                        一鍵產生並下載 30 秒短片（.{videoSupportInfo?.extension ?? 'webm'}）
+                        一鍵產生並下載{' '}
+                        <span className="font-mono tabular-nums">{roundedTotalSec}</span> 秒短片（.
+                        {videoSupportInfo?.extension ?? 'webm'}）
                       </span>
                     </button>
                   ) : (
@@ -1466,7 +1628,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                   <button
                     type="button"
                     disabled={isExporting}
-                    onClick={handleDownloadAllSixSrt}
+                    onClick={() => void handleDownloadAllSixSrt()}
                     className="tactile-btn-soft min-h-[48px] px-4 py-2 text-xs sm:text-sm font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
                   >
                     <Download className="w-4 h-4 text-[#D94E43] dark:text-[#FF9E96]" aria-hidden="true" />
@@ -1533,9 +1695,9 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                   </p>
                 </div>
 
-                {/* Minimal 5-Scene Script List (Zero manual upload/download/rerecord clutter) */}
+                {/* Minimal 5-Scene Script List with Live Voice-Synced Timecodes */}
                 <div className="divide-y divide-[var(--border-notebook)] border-t-2 border-[var(--border-notebook)]">
-                  {PROMO_VIDEO_SCENES.map((scene) => {
+                  {timeline.scenes.map((scene) => {
                     const track = voiceTracks.find((tr) => tr.sceneIndex === scene.index);
                     const isGeneratingThis =
                       isAutoGeneratingVoice && autoSynthState.currentScene === scene.index;
@@ -1543,20 +1705,24 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                     const isCurrent =
                       currentSec >= scene.startSec &&
                       (currentSec < scene.endSec ||
-                        (scene.index === PROMO_VIDEO_SCENES.length - 1 &&
-                          currentSec <= PROMO_VIDEO_DURATION_SEC));
+                        (scene.index === timeline.scenes.length - 1 &&
+                          currentSec <= totalDurationSec));
 
                     const statusLabel = !withVoice
                       ? '僅顯示 CC 字幕'
                       : isGeneratingThis
                         ? 'AI 自動生成甜美女聲中…'
                         : isReady
-                          ? '女聲音軌已自動就緒'
-                          : track?.buffer && !track.scriptMatches
-                            ? '文字已微調，將自動更新女聲'
-                            : ttsAvailable
-                              ? '排隊自動生成中'
-                              : '純靜態字幕模式';
+                          ? scene.hasRealVoice
+                            ? `已同步語音（${scene.audioTrimDurationSec.toFixed(1)}s）`
+                            : '語音波形對齊中…'
+                          : autoSynthState.status === 'error'
+                            ? '尚未生成（可點上方重試）'
+                            : track?.buffer && !track.scriptMatches
+                              ? '文字已微調，將自動更新女聲'
+                              : ttsAvailable
+                                ? '排隊自動生成中'
+                                : '純靜態字幕模式';
 
                     return (
                       <div key={scene.index} className="py-3.5 space-y-2">

@@ -13,10 +13,12 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 
 // Dedicated module-scope v1beta client for Gemini 3.8 TTS (SDK >= 3.0 defaults to v1)
 let cachedAudioAi: GoogleGenAI | null = null;
+let cachedApiKey = '';
 function getAudioAi(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
-  if (!cachedAudioAi) {
+  if (!cachedAudioAi || cachedApiKey !== apiKey) {
+    cachedApiKey = apiKey;
     cachedAudioAi = new GoogleGenAI({
       apiKey,
       apiVersion: 'v1beta',
