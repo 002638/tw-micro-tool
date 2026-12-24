@@ -18,7 +18,6 @@ import {
   RotateCcw,
   Square,
   Subtitles,
-  Upload,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -43,7 +42,6 @@ import { useI18n } from '../i18n/I18nContext';
 import { LangCode } from '../i18n/types';
 import {
   checkPromoTtsAvailability,
-  clearCachedLangVoices,
   ResolvedSceneVoiceTrack,
   resolveLangVoiceTracks,
   saveCachedSceneVoice,
@@ -138,7 +136,6 @@ function triggerDownloadUrl(href: string, filename: string): void {
 }
 
 function triggerDownloadTextFile(content: string, filename: string, mime = 'text/plain;charset=utf-8'): void {
-  // Include UTF-8 BOM so Windows players, Premiere & YouTube Studio decode CJK/Thai/Vietnamese cleanly
   const blob = new Blob([`\uFEFF${content}`], { type: mime });
   const url = URL.createObjectURL(blob);
   triggerDownloadUrl(url, filename);
@@ -168,12 +165,10 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
   const [graphicUrls, setGraphicUrls] = useState<Partial<Record<PromoGraphicId, string>>>({});
   const [isRenderingGraphics, setIsRenderingGraphics] = useState<boolean>(false);
 
-  // 30s Vertical Video preview & recording state
+  // 30s Vertical Video preview & export state
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const qrCacheRef = useRef<HTMLCanvasElement | null>(null);
   const previewAudioRef = useRef<PromoPreviewAudioController | null>(null);
-  const importInputRef = useRef<HTMLInputElement | null>(null);
-  const importTargetSceneRef = useRef<number>(0);
 
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentSec, setCurrentSec] = useState<number>(0);
@@ -188,21 +183,30 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
   const [voiceStyle, setVoiceStyle] = useState<PromoVoiceStyleId>('bright-sweet');
   const [scriptsByLang, setScriptsByLang] = useState<Record<LangCode, FiveSceneScripts>>(loadSavedScripts);
 
+  // Automatic AI Voice Synthesis state
   const [ttsAvailable, setTtsAvailable] = useState<boolean>(false);
   const [ttsChecked, setTtsChecked] = useState<boolean>(false);
   const [voiceTracks, setVoiceTracks] = useState<ResolvedSceneVoiceTrack[]>([]);
-  const [isLoadingVoices, setIsLoadingVoices] = useState<boolean>(false);
-  const [synthProgress, setSynthProgress] = useState<{ active: boolean; current: number; total: number }>({
-    active: false,
-    current: 0,
-    total: 0,
+  const [autoSynthState, setAutoSynthState] = useState<{
+    status: 'idle' | 'checking' | 'generating' | 'ready' | 'error';
+    currentScene: number | null;
+    doneCount: number;
+    totalCount: number;
+    errorMessage: string;
+  }>({
+    status: 'idle',
+    currentScene: null,
+    doneCount: 0,
+    totalCount: 0,
+    errorMessage: '',
   });
-  const synthAbortRef = useRef<AbortController | null>(null);
+  const [autoRetryNonce, setAutoRetryNonce] = useState<number>(0);
+  const autoSynthAbortRef = useRef<AbortController | null>(null);
 
-  const [isRecording, setIsRecording] = useState<boolean>(false);
-  const [recordProgress, setRecordProgress] = useState<number>(0);
-  const [recordSec, setRecordSec] = useState<number>(0);
-  const recordAbortRef = useRef<AbortController | null>(null);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [exportProgress, setExportProgress] = useState<number>(0);
+  const [exportSec, setExportSec] = useState<number>(0);
+  const exportAbortRef = useRef<AbortController | null>(null);
 
   const normalizedUrl = useMemo(() => normalizePromoSiteUrl(siteUrlInput), [siteUrlInput]);
   const allPosts = useMemo(() => buildPromoPosts(normalizedUrl), [normalizedUrl]);
@@ -214,6 +218,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
   const visualCopy = PROMO_VISUAL_COPY[studioLang];
   const currentScripts = scriptsByLang[studioLang];
   const defaultScripts = DEFAULT_PROMO_VOICE_SCRIPTS[studioLang];
+  const currentScriptsKey = useMemo(() => currentScripts.join('\u0001'), [currentScripts]);
   const ccCues = useMemo(() => buildTimedCcCues(currentScripts), [currentScripts]);
   const videoCaptionText = useMemo(
     () => visualCopy.videoSocialCaption.replace('{{URL}}', normalizedUrl),
@@ -221,19 +226,14 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
   );
   const videoSupportInfo = useMemo(() => pickSupportedVideoMimeType(), []);
 
-  const readyVoiceCount = useMemo(
-    () => voiceTracks.filter((tr) => tr.buffer !== null).length,
+  const readyMatchingCount = useMemo(
+    () => voiceTracks.filter((tr) => tr.buffer !== null && tr.scriptMatches).length,
     [voiceTracks]
   );
-  const hasStaleVoice = useMemo(
-    () => voiceTracks.some((tr) => tr.buffer !== null && !tr.scriptMatches),
-    [voiceTracks]
+  const hasEditedScript = useMemo(
+    () => currentScripts.some((s, i) => s.trim() !== defaultScripts[i].trim()),
+    [currentScripts, defaultScripts]
   );
-  const hasCustomVoiceOrScript = useMemo(() => {
-    const scriptChanged = currentScripts.some((s, i) => s.trim() !== defaultScripts[i].trim());
-    const hasCustomClip = voiceTracks.some((tr) => tr.source === 'custom');
-    return scriptChanged || hasCustomClip;
-  }, [currentScripts, defaultScripts, voiceTracks]);
 
   const rawVoiceBuffers = useMemo(
     () => [0, 1, 2, 3, 4].map((idx) => voiceTracks.find((tr) => tr.sceneIndex === idx)?.buffer ?? null),
@@ -254,7 +254,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
     }
   }, [scriptsByLang]);
 
-  // Check if backend AI TTS synthesis API is available (AI Studio vs static GitHub Pages)
+  // Check backend AI TTS engine availability once on mount
   useEffect(() => {
     let cancelled = false;
     void checkPromoTtsAvailability().then((status) => {
@@ -268,42 +268,170 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
     };
   }, []);
 
-  // Resolve voice tracks for current language (IndexedDB custom cache -> bundled static MP3)
-  const refreshVoiceTracks = useCallback(
-    async (lang: LangCode, scripts: FiveSceneScripts) => {
-      setIsLoadingVoices(true);
-      const resolved = await resolveLangVoiceTracks(lang, scripts, DEFAULT_PROMO_VOICE_SCRIPTS[lang]);
-      setVoiceTracks(resolved);
-      setIsLoadingVoices(false);
-      return resolved;
-    },
-    []
-  );
-
-  useEffect(() => {
-    if (activeTab !== 'video') return;
-    let cancelled = false;
-    setIsLoadingVoices(true);
-    void resolveLangVoiceTracks(studioLang, currentScripts, defaultScripts).then((resolved) => {
-      if (!cancelled) {
-        setVoiceTracks(resolved);
-        setIsLoadingVoices(false);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTab, studioLang, currentScripts, defaultScripts]);
-
-  // Stop audio preview when switching tabs, changing languages, or starting recording
   const stopPreviewAudio = useCallback(() => {
     previewAudioRef.current?.stop();
   }, []);
 
+  /**
+   * Core automatic voice track resolver & incremental synthesizer.
+   * Resolves cached/bundled clips first, then automatically synthesizes ONLY missing or edited scenes.
+   */
+  const ensureVoicesReady = useCallback(
+    async (
+      targetLang: LangCode,
+      targetStyle: PromoVoiceStyleId,
+      targetScripts: FiveSceneScripts,
+      signal?: AbortSignal
+    ): Promise<(ArrayBuffer | null)[]> => {
+      const defScripts = DEFAULT_PROMO_VOICE_SCRIPTS[targetLang];
+      setAutoSynthState((prev) => ({
+        ...prev,
+        status: 'checking',
+        errorMessage: '',
+      }));
+
+      let resolved = await resolveLangVoiceTracks(targetLang, targetStyle, targetScripts, defScripts);
+      if (signal?.aborted) {
+        return [0, 1, 2, 3, 4].map((i) => resolved[i]?.buffer ?? null);
+      }
+      setVoiceTracks(resolved);
+
+      const scenesNeedingVoice = resolved
+        .filter((tr) => !tr.buffer || !tr.scriptMatches)
+        .map((tr) => tr.sceneIndex);
+
+      if (scenesNeedingVoice.length === 0) {
+        setAutoSynthState({
+          status: 'ready',
+          currentScene: null,
+          doneCount: 5,
+          totalCount: 5,
+          errorMessage: '',
+        });
+        return [0, 1, 2, 3, 4].map((i) => resolved[i]?.buffer ?? null);
+      }
+
+      if (!ttsAvailable) {
+        setAutoSynthState({
+          status: 'idle',
+          currentScene: null,
+          doneCount: 5 - scenesNeedingVoice.length,
+          totalCount: 5,
+          errorMessage: '',
+        });
+        return [0, 1, 2, 3, 4].map((i) => resolved[i]?.buffer ?? null);
+      }
+
+      // Automatically synthesize missing or modified scenes via Gemini TTS
+      try {
+        for (let step = 0; step < scenesNeedingVoice.length; step += 1) {
+          if (signal?.aborted) break;
+          const sceneIdx = scenesNeedingVoice[step];
+          setAutoSynthState({
+            status: 'generating',
+            currentScene: sceneIdx,
+            doneCount: step,
+            totalCount: scenesNeedingVoice.length,
+            errorMessage: '',
+          });
+
+          const textToSpeak = targetScripts[sceneIdx].trim() || defScripts[sceneIdx];
+          const synth = await synthesizeSceneVoiceApi({
+            lang: targetLang,
+            voiceStyle: targetStyle,
+            text: textToSpeak,
+            signal,
+          });
+
+          if (signal?.aborted) break;
+
+          await saveCachedSceneVoice(
+            targetLang,
+            sceneIdx,
+            targetStyle,
+            textToSpeak,
+            synth.mimeType,
+            synth.buffer
+          );
+
+          resolved = await resolveLangVoiceTracks(targetLang, targetStyle, targetScripts, defScripts);
+          if (!signal?.aborted) {
+            setVoiceTracks(resolved);
+          }
+        }
+
+        if (!signal?.aborted) {
+          setAutoSynthState({
+            status: 'ready',
+            currentScene: null,
+            doneCount: 5,
+            totalCount: 5,
+            errorMessage: '',
+          });
+        }
+      } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          return [0, 1, 2, 3, 4].map((i) => resolved[i]?.buffer ?? null);
+        }
+        const msg = err instanceof Error ? err.message : '甜美女聲音軌自動生成暫時失敗';
+        setAutoSynthState({
+          status: 'error',
+          currentScene: null,
+          doneCount: resolved.filter((tr) => tr.buffer !== null && tr.scriptMatches).length,
+          totalCount: 5,
+          errorMessage: msg,
+        });
+      }
+
+      return [0, 1, 2, 3, 4].map((i) => resolved[i]?.buffer ?? null);
+    },
+    [ttsAvailable]
+  );
+
+  // Automatically trigger background AI voice generation whenever:
+  // - entering Tab 3 (video)
+  // - switching language or sweet voice style
+  // - finishing a script edit (debounced cleanly so typing never spams API)
+  const prevLangStyleRef = useRef<string>('');
+  useEffect(() => {
+    if (activeTab !== 'video' || !ttsChecked || !withVoice || isExporting) return;
+
+    const langStyleKey = `${studioLang}:${voiceStyle}`;
+    const isLangOrStyleSwitch = prevLangStyleRef.current !== langStyleKey;
+    prevLangStyleRef.current = langStyleKey;
+
+    autoSynthAbortRef.current?.abort();
+    const controller = new AbortController();
+    autoSynthAbortRef.current = controller;
+
+    // Immediate on language/style switch; gentle 1.1s debounce when editing text
+    const delayMs = isLangOrStyleSwitch ? 80 : 1100;
+    const timer = window.setTimeout(() => {
+      void ensureVoicesReady(studioLang, voiceStyle, scriptsByLang[studioLang], controller.signal);
+    }, delayMs);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    activeTab,
+    ttsChecked,
+    withVoice,
+    isExporting,
+    studioLang,
+    voiceStyle,
+    currentScriptsKey,
+    autoRetryNonce,
+    ensureVoicesReady,
+    scriptsByLang,
+  ]);
+
+  // Stop audio preview when switching tabs, language, or voice style
   useEffect(() => {
     stopPreviewAudio();
     setIsPlaying(false);
-  }, [activeTab, studioLang, stopPreviewAudio]);
+  }, [activeTab, studioLang, voiceStyle, stopPreviewAudio]);
 
   // Generate QR code cache whenever target URL changes
   useEffect(() => {
@@ -366,7 +494,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
       ccCues,
     });
 
-    if (!isPlaying || isRecording) return;
+    if (!isPlaying || isExporting) return;
 
     let rafId = 0;
     let lastTs = performance.now();
@@ -397,13 +525,13 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
 
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [activeTab, isPlaying, isRecording, studioLang, normalizedUrl, showCcSubtitles, ccCues, stopPreviewAudio]);
+  }, [activeTab, isPlaying, isExporting, studioLang, normalizedUrl, showCcSubtitles, ccCues, stopPreviewAudio]);
 
-  // Cleanup audio & recordings on unmount
+  // Cleanup audio & tasks on unmount
   useEffect(() => {
     return () => {
-      recordAbortRef.current?.abort();
-      synthAbortRef.current?.abort();
+      exportAbortRef.current?.abort();
+      autoSynthAbortRef.current?.abort();
       previewAudioRef.current?.stop();
     };
   }, []);
@@ -416,36 +544,59 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
   };
 
   const startPlaybackFrom = useCallback(
-    (startSec: number, tracksOverride?: (ArrayBuffer | null)[]) => {
+    async (startSec: number) => {
       const clamped = Math.max(0, Math.min(PROMO_VIDEO_DURATION_SEC - 0.1, startSec));
       currentSecRef.current = clamped;
       setCurrentSec(clamped);
+
+      let activeTracks = rawVoiceBuffers;
+      if (withVoice && readyMatchingCount < 5 && ttsAvailable) {
+        // Cancel any debounced background synthesis and immediately finish generating so playback has full voice
+        autoSynthAbortRef.current?.abort();
+        const ctrl = new AbortController();
+        autoSynthAbortRef.current = ctrl;
+        activeTracks = await ensureVoicesReady(studioLang, voiceStyle, currentScripts, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+      }
+
       setIsPlaying(true);
-      const ctrl = ensureAudioController();
-      void ctrl.start({
+      const audioCtrl = ensureAudioController();
+      void audioCtrl.start({
         fromSec: clamped,
         withVoice,
         withMusic,
         voiceVolume,
         musicVolume,
-        voiceRawTracks: tracksOverride ?? rawVoiceBuffers,
+        voiceRawTracks: activeTracks,
       });
     },
-    [withVoice, withMusic, voiceVolume, musicVolume, rawVoiceBuffers]
+    [
+      rawVoiceBuffers,
+      withVoice,
+      readyMatchingCount,
+      ttsAvailable,
+      ensureVoicesReady,
+      studioLang,
+      voiceStyle,
+      currentScripts,
+      withMusic,
+      voiceVolume,
+      musicVolume,
+    ]
   );
 
   const handleTogglePlay = () => {
-    if (isRecording) return;
+    if (isExporting) return;
     if (isPlaying) {
       stopPreviewAudio();
       setIsPlaying(false);
     } else {
       const startAt = currentSecRef.current >= PROMO_VIDEO_DURATION_SEC - 0.25 ? 0 : currentSecRef.current;
-      startPlaybackFrom(startAt);
+      void startPlaybackFrom(startAt);
     }
   };
 
-  const handleSeek = (sec: number, resumeAudio = false) => {
+  const handleSeek = (sec: number) => {
     const clamped = Math.max(0, Math.min(PROMO_VIDEO_DURATION_SEC, sec));
     currentSecRef.current = clamped;
     setCurrentSec(clamped);
@@ -456,8 +607,8 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
         ccCues,
       });
     }
-    if (resumeAudio || isPlaying) {
-      startPlaybackFrom(clamped);
+    if (isPlaying) {
+      void startPlaybackFrom(clamped);
     }
   };
 
@@ -497,184 +648,13 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
     });
   };
 
-  const handleSynthesizeScenes = async (sceneIndices: number[]) => {
-    if (synthProgress.active || isRecording) return;
+  const handleResetDefaultScripts = () => {
+    if (isExporting) return;
     stopPreviewAudio();
     setIsPlaying(false);
-
-    const controller = new AbortController();
-    synthAbortRef.current = controller;
-    setSynthProgress({ active: true, current: 0, total: sceneIndices.length });
-
-    let successCount = 0;
-    try {
-      for (let i = 0; i < sceneIndices.length; i += 1) {
-        const idx = sceneIndices[i];
-        setSynthProgress({ active: true, current: i + 1, total: sceneIndices.length });
-        const scriptText = currentScripts[idx].trim() || defaultScripts[idx];
-        const result = await synthesizeSceneVoiceApi({
-          lang: studioLang,
-          voiceStyle,
-          text: scriptText,
-          signal: controller.signal,
-        });
-        await saveCachedSceneVoice(
-          studioLang,
-          idx,
-          voiceStyle,
-          scriptText,
-          result.mimeType,
-          result.buffer
-        );
-        successCount += 1;
-      }
-
-      const updated = await refreshVoiceTracks(studioLang, currentScripts);
-      if (sceneIndices.length === 1) {
-        const sIdx = sceneIndices[0];
-        showToast(`第 ${sIdx + 1} 段甜美女聲已合成完成 ✨`, 'mint');
-        const nextBuffers = [0, 1, 2, 3, 4].map(
-          (idx) => updated.find((tr) => tr.sceneIndex === idx)?.buffer ?? null
-        );
-        startPlaybackFrom(PROMO_VIDEO_SCENES[sIdx].startSec, nextBuffers);
-      } else {
-        showToast(`已完成「${visualCopy.langLabel}」全部 ${successCount} 段甜美女聲合成 ✨`, 'mint');
-      }
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        showToast('已取消語音合成', 'peach');
-      } else {
-        showToast(err instanceof Error ? err.message : '甜美女聲合成失敗，請重試', 'peach');
-      }
-    } finally {
-      synthAbortRef.current = null;
-      setSynthProgress({ active: false, current: 0, total: 0 });
-    }
-  };
-
-  const handleSynthesizeAllSixLanguages = async () => {
-    if (synthProgress.active || isRecording) return;
-    stopPreviewAudio();
-    setIsPlaying(false);
-
-    const controller = new AbortController();
-    synthAbortRef.current = controller;
-    const total = STUDIO_LANGS.length * 5;
-    setSynthProgress({ active: true, current: 0, total });
-
-    let done = 0;
-    try {
-      for (const item of STUDIO_LANGS) {
-        const langScripts = scriptsByLang[item.code];
-        const fallbackScripts = DEFAULT_PROMO_VOICE_SCRIPTS[item.code];
-        for (let idx = 0; idx < 5; idx += 1) {
-          done += 1;
-          setSynthProgress({ active: true, current: done, total });
-          const text = langScripts[idx].trim() || fallbackScripts[idx];
-          const result = await synthesizeSceneVoiceApi({
-            lang: item.code,
-            voiceStyle,
-            text,
-            signal: controller.signal,
-          });
-          await saveCachedSceneVoice(
-            item.code,
-            idx,
-            voiceStyle,
-            text,
-            result.mimeType,
-            result.buffer
-          );
-        }
-      }
-      await refreshVoiceTracks(studioLang, currentScripts);
-      showToast('全部 6 國語言（30 段）AI 甜美女聲已合成並快取完成 ✨', 'mint');
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        showToast('已取消 6 國批次語音合成', 'peach');
-      } else {
-        showToast(err instanceof Error ? err.message : '批次合成甜美女聲失敗，請稍後重試', 'peach');
-      }
-      await refreshVoiceTracks(studioLang, currentScripts);
-    } finally {
-      synthAbortRef.current = null;
-      setSynthProgress({ active: false, current: 0, total: 0 });
-    }
-  };
-
-  const handleDownloadLangAudioPack = () => {
-    const ready = voiceTracks.filter((tr) => tr.buffer !== null);
-    if (ready.length === 0) return;
-    ready.forEach((tr, i) => {
-      if (!tr.buffer) return;
-      const ext = tr.mimeType.includes('wav') ? 'wav' : 'mp3';
-      window.setTimeout(() => {
-        const blob = new Blob([tr.buffer!.slice(0)], { type: tr.mimeType || 'audio/wav' });
-        const url = URL.createObjectURL(blob);
-        triggerDownloadUrl(url, `scene-${tr.sceneIndex}.${ext}`);
-        window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      }, i * 240);
-    });
-    showToast(`已開始下載「${visualCopy.langLabel}」${ready.length} 段女聲音檔（可放入 public/promo-audio/${studioLang}/ 供靜態站內建）✨`, 'mint');
-  };
-
-  const handleCancelSynth = () => {
-    synthAbortRef.current?.abort();
-  };
-
-  const handleResetLangVoiceAndScript = async () => {
-    if (synthProgress.active || isRecording) return;
-    stopPreviewAudio();
-    setIsPlaying(false);
-    await clearCachedLangVoices(studioLang);
     const resetScripts = [...defaultScripts] as FiveSceneScripts;
     setScriptsByLang((prev) => ({ ...prev, [studioLang]: resetScripts }));
-    await refreshVoiceTracks(studioLang, resetScripts);
-    showToast(`已恢復「${visualCopy.langLabel}」預設旁白與內建甜美女聲 ✨`, 'mint');
-  };
-
-  const handleTriggerImportAudio = (sceneIndex: number) => {
-    importTargetSceneRef.current = sceneIndex;
-    if (importInputRef.current) {
-      importInputRef.current.value = '';
-      importInputRef.current.click();
-    }
-  };
-
-  const handleImportAudioFile = async (ev: React.ChangeEvent<HTMLInputElement>) => {
-    const file = ev.target.files?.[0];
-    if (!file) return;
-    const sceneIdx = importTargetSceneRef.current;
-    try {
-      const buf = await file.arrayBuffer();
-      if (buf.byteLength < 512) {
-        showToast('音檔過小或格式無效，請選擇有效的 MP3 或 WAV 檔案', 'peach');
-        return;
-      }
-      await saveCachedSceneVoice(
-        studioLang,
-        sceneIdx,
-        voiceStyle,
-        currentScripts[sceneIdx],
-        file.type || 'audio/mpeg',
-        buf
-      );
-      await refreshVoiceTracks(studioLang, currentScripts);
-      showToast(`已匯入第 ${sceneIdx + 1} 段自訂配音 ✨`, 'mint');
-    } catch {
-      showToast('無法讀取此音檔，請改選 MP3 或 WAV 格式', 'peach');
-    }
-  };
-
-  const handleDownloadSceneAudio = (sceneIdx: number) => {
-    const track = voiceTracks.find((tr) => tr.sceneIndex === sceneIdx);
-    if (!track?.buffer) return;
-    const ext = track.mimeType.includes('wav') ? 'wav' : 'mp3';
-    const blob = new Blob([track.buffer.slice(0)], { type: track.mimeType || 'audio/mpeg' });
-    const url = URL.createObjectURL(blob);
-    triggerDownloadUrl(url, `tw-micro-tool-voice-${studioLang}-scene-${sceneIdx + 1}.${ext}`);
-    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    showToast(`已下載第 ${sceneIdx + 1} 段女聲音檔 ✨`, 'mint');
+    showToast(`已恢復「${visualCopy.langLabel}」預設旁白與 CC 字幕腳本 ✨`, 'mint');
   };
 
   const handleDownloadCurrentSrt = () => {
@@ -697,32 +677,34 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
     showToast('已開始依序下載 6 國語言標準 .srt 字幕包 ✨', 'mint');
   };
 
-  const handleStartRecordVideo = async () => {
-    if (isRecording || synthProgress.active) return;
+  const handleGenerateAndDownloadVideo = async () => {
+    if (isExporting) return;
     stopPreviewAudio();
     setIsPlaying(false);
 
-    // If voice is enabled and some clips are missing while AI server is ready, synthesize them first
-    let activeBuffers = rawVoiceBuffers;
-    if (withVoice) {
-      const missingIndices = [0, 1, 2, 3, 4].filter((idx) => !rawVoiceBuffers[idx]);
-      if (missingIndices.length > 0 && ttsAvailable) {
-        showToast(`先自動合成缺少的 ${missingIndices.length} 段甜美女聲，完成後立即開始錄影…`, 'mint');
-        await handleSynthesizeScenes(missingIndices);
-        const refreshed = await refreshVoiceTracks(studioLang, currentScripts);
-        activeBuffers = [0, 1, 2, 3, 4].map(
-          (idx) => refreshed.find((tr) => tr.sceneIndex === idx)?.buffer ?? null
-        );
-      }
-    }
-
     const controller = new AbortController();
-    recordAbortRef.current = controller;
-    setIsRecording(true);
-    setRecordProgress(0);
-    setRecordSec(0);
+    exportAbortRef.current = controller;
+    setIsExporting(true);
+    setExportProgress(0);
+    setExportSec(0);
 
     try {
+      // Step 1: Automatically ensure all 5 sweet female voice clips match the latest script & tone
+      let activeBuffers = rawVoiceBuffers;
+      if (withVoice && (readyMatchingCount < 5 || autoSynthState.status === 'generating')) {
+        autoSynthAbortRef.current?.abort();
+        activeBuffers = await ensureVoicesReady(
+          studioLang,
+          voiceStyle,
+          currentScripts,
+          controller.signal
+        );
+        if (controller.signal.aborted) {
+          throw new Error('RECORDING_ABORTED');
+        }
+      }
+
+      // Step 2: Automatically mix voice + auto-ducked BGM + dynamic CC subtitles into 30s 9:16 video
       const result = await recordPromoVideo30s({
         lang: studioLang,
         siteUrl: normalizedUrl,
@@ -735,8 +717,8 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
         ccCues,
         signal: controller.signal,
         onProgress: (ratio, sec) => {
-          setRecordProgress(Math.round(ratio * 100));
-          setRecordSec(sec);
+          setExportProgress(Math.round(ratio * 100));
+          setExportSec(sec);
           currentSecRef.current = sec;
           setCurrentSec(sec);
           const ctx = previewCanvasRef.current?.getContext('2d');
@@ -752,38 +734,29 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
       const objectUrl = URL.createObjectURL(result.blob);
       triggerDownloadUrl(objectUrl, `tw-micro-tool-30s-${studioLang}.${result.extension}`);
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000);
-      showToast(`30 秒有聲直式短片已生成並下載（.${result.extension}）✨`, 'mint');
+      showToast(`30 秒甜美女聲教學短片已自動生成並下載（.${result.extension}）✨`, 'mint');
     } catch (error) {
       const msg = error instanceof Error ? error.message : '';
       if (msg === 'RECORDING_ABORTED') {
-        showToast('已取消錄製短片', 'peach');
+        showToast('已取消短片輸出', 'peach');
       } else {
-        showToast('此瀏覽器暫不支援影片錄製，建議改用 Chrome 或 Edge 桌面版開啟', 'peach');
+        showToast('此瀏覽器暫不支援短片匯出，建議改用 Chrome 或 Edge 桌面版開啟', 'peach');
       }
     } finally {
-      recordAbortRef.current = null;
-      setIsRecording(false);
-      setRecordProgress(0);
+      exportAbortRef.current = null;
+      setIsExporting(false);
+      setExportProgress(0);
     }
   };
 
-  const handleCancelRecording = () => {
-    recordAbortRef.current?.abort();
+  const handleCancelExport = () => {
+    exportAbortRef.current?.abort();
   };
 
-  const isBusy = isRecording || synthProgress.active;
+  const isAutoGeneratingVoice = autoSynthState.status === 'generating';
 
   return (
     <div className="min-h-dvh bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Hidden audio file input for optional custom audio clip import */}
-      <input
-        ref={importInputRef}
-        type="file"
-        accept="audio/mpeg,audio/wav,audio/mp4,audio/ogg,audio/webm,audio/*"
-        onChange={(e) => void handleImportAudioFile(e)}
-        className="hidden"
-      />
-
       {/* Clean Single-Row Studio Header */}
       <header className="sticky top-0 z-30 h-16 bg-[var(--bg-card)]/95 backdrop-blur-md border-b-2 border-[var(--border-notebook)]">
         <div className="max-w-[1160px] h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4">
@@ -807,7 +780,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
               <span aria-hidden="true">·</span>
               <span>實機圖卡與海報</span>
               <span aria-hidden="true">·</span>
-              <span>9:16 甜美女聲＋CC短片</span>
+              <span>9:16 自動配音＋CC短片</span>
             </div>
           </div>
 
@@ -861,7 +834,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
             <div className="space-y-1.5">
               <div className="text-xs font-extrabold text-[var(--text-secondary)] flex items-center gap-1.5">
                 <Globe className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>圖卡、甜美女聲與 CC 字幕語系</span>
+                <span>圖卡、自動甜美女聲與 CC 字幕語系</span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {STUDIO_LANGS.map((item) => {
@@ -870,7 +843,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                     <button
                       key={item.code}
                       type="button"
-                      disabled={isBusy}
+                      disabled={isExporting}
                       onClick={() => setStudioLang(item.code)}
                       className={`min-h-[40px] px-3 py-1.5 rounded-full text-xs font-extrabold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
                         selected
@@ -1142,7 +1115,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
         )}
 
         {/* ================================================================ */}
-        {/* TAB 3: 30-Second Vertical 9:16 Tutorial Video + Voice + CC Studio */}
+        {/* TAB 3: Fully Automatic 30s Sweet Female Voice + CC Video Studio  */}
         {/* ================================================================ */}
         {activeTab === 'video' && (
           <div className="grid grid-cols-1 lg:grid-cols-[356px_1fr] gap-6 items-start">
@@ -1155,10 +1128,27 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                   height={PROMO_VIDEO_HEIGHT}
                   className="w-full h-full block"
                 />
-                {isRecording && (
+
+                {isAutoGeneratingVoice && !isExporting && (
                   <div className="absolute inset-x-3 top-3 rounded-2xl bg-[#2D3142]/92 text-white px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-extrabold">
-                    <span>錄製中 {formatClock(recordSec)} / 00:30</span>
-                    <span className="font-mono tabular-nums text-[#FFD166]">{recordProgress}%</span>
+                    <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[#FFD166]" aria-hidden="true" />
+                      <span className="truncate">依腳本自動生成甜美女聲…</span>
+                    </span>
+                    <span className="font-mono tabular-nums text-[#FFD166] shrink-0">
+                      {autoSynthState.doneCount + 1}/{autoSynthState.totalCount}
+                    </span>
+                  </div>
+                )}
+
+                {isExporting && (
+                  <div className="absolute inset-x-3 top-3 rounded-2xl bg-[#2D3142]/92 text-white px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-extrabold">
+                    <span>
+                      {isAutoGeneratingVoice
+                        ? `自動生成女聲 ${autoSynthState.doneCount + 1}/${autoSynthState.totalCount}`
+                        : `輸出短片 ${formatClock(exportSec)} / 00:30`}
+                    </span>
+                    <span className="font-mono tabular-nums text-[#FFD166]">{exportProgress}%</span>
                   </div>
                 )}
               </div>
@@ -1174,7 +1164,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                   min={0}
                   max={PROMO_VIDEO_DURATION_SEC}
                   step={0.1}
-                  disabled={isBusy}
+                  disabled={isExporting}
                   value={currentSec}
                   onChange={(e) => handleSeek(Number(e.target.value))}
                   aria-label="影片時間軸"
@@ -1183,7 +1173,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={isExporting}
                     onClick={handleTogglePlay}
                     className={`tactile-btn flex-1 min-h-[42px] px-3 py-2 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50 ${
                       isPlaying
@@ -1205,8 +1195,8 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                   </button>
                   <button
                     type="button"
-                    disabled={isBusy}
-                    onClick={() => startPlaybackFrom(0)}
+                    disabled={isExporting}
+                    onClick={() => void startPlaybackFrom(0)}
                     className="tactile-btn-soft min-h-[42px] px-3.5 py-2 text-xs font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
                   >
                     <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1214,38 +1204,67 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                   </button>
                 </div>
 
-                {/* Quiet inline audio readiness metadata */}
+                {/* Quiet automatic voice status strip */}
                 <div className="flex items-center justify-between gap-2 pt-1 text-[11px] font-semibold text-[var(--text-secondary)]">
-                  <span>語系：{visualCopy.langLabel}</span>
+                  <span>
+                    {visualCopy.langLabel} · {selectedStyleMeta.label}
+                  </span>
                   <span className="font-mono tabular-nums">
-                    {isLoadingVoices
-                      ? '載入語音中…'
-                      : readyVoiceCount === 5
-                        ? '甜美女聲 5/5 段就緒'
-                        : `女聲就緒 ${readyVoiceCount}/5 段`}
+                    {!withVoice
+                      ? '女聲已關閉'
+                      : isAutoGeneratingVoice
+                        ? `自動生成中 ${autoSynthState.doneCount + 1}/${autoSynthState.totalCount}`
+                        : readyMatchingCount === 5
+                          ? '甜美女聲 5/5 就緒'
+                          : autoSynthState.status === 'checking'
+                            ? '檢查音軌中…'
+                            : `已就緒 ${readyMatchingCount}/5`}
                   </span>
                 </div>
               </div>
             </div>
 
-            {/* Right Column: Mix & Export, Voice Style & 5-Scene Script Editor, Social Caption */}
+            {/* Right Column: Auto Mix & Export, Voice Style & 5-Scene Script Editor, Social Caption */}
             <div className="space-y-5">
-              {/* Card 1: Audio Mixing, CC Subtitle Toggle & Export CTA */}
+              {/* Card 1: Auto Voice Mix, CC Subtitle Toggle & Export CTAs */}
               <div className="bento-card-static p-5 space-y-4">
                 <div className="space-y-1">
                   <h2 className="font-display text-lg font-extrabold text-[var(--text-primary)]">
-                    30 秒有聲教學短片與 CC 字幕匯出（1080×1920）
+                    30 秒自動配音教學短片與 CC 字幕（1080×1920）
                   </h2>
                   <p className="text-xs sm:text-sm font-semibold text-[var(--text-secondary)]">
-                    甜美女聲介紹＋自動閃避降音配樂＋高對比動態 CC 字幕一次整合，並可同步匯出標準
-                    <code className="mx-1 font-mono text-[var(--text-primary)]">.srt</code>
-                    上傳 YouTube 多語系 CC 軌道。
+                    系統自動依下方旁白腳本生成甜美女聲音軌，與自動降音輕快配樂、高對比動態 CC 字幕直接合成短片，完全免手動錄音。
                   </p>
                 </div>
 
+                {/* Error recovery banner only when AI TTS fails */}
+                {withVoice && autoSynthState.status === 'error' && (
+                  <div className="p-3.5 rounded-2xl bg-[#FFF0EE] dark:bg-[#3A2220] border-2 border-[#FF8A80] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <p className="text-xs font-bold text-[#B42318] dark:text-[#FFACA6]">
+                      {autoSynthState.errorMessage}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={isExporting}
+                      onClick={() => setAutoRetryNonce((n) => n + 1)}
+                      className="tactile-btn-soft min-h-[36px] px-3.5 py-1.5 text-xs font-extrabold bg-white dark:bg-[#2D2522] text-[#2D3142] dark:text-[#FAF5F0] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>重新自動生成</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Helpful static-host note when opened on GitHub Pages without cached/bundled audio */}
+                {withVoice && ttsChecked && !ttsAvailable && readyMatchingCount < 5 && (
+                  <div className="p-3.5 rounded-2xl bg-[var(--bg-canvas)] border-2 border-[var(--border-notebook)] text-xs font-semibold text-[var(--text-secondary)]">
+                    提示：全自動 AI 甜美女聲生成需於 AI Studio 預覽頁執行；在純靜態 GitHub Pages 環境仍可直接預覽並匯出含動態 CC 字幕、輕快配樂與 6 國 .srt 的短片。
+                  </div>
+                )}
+
                 {/* Clean single-elevation mixer rows separated by hairline borders */}
                 <div className="divide-y divide-[var(--border-notebook)] border-y-2 border-[var(--border-notebook)]">
-                  {/* Row 1: Sweet Female Voiceover */}
+                  {/* Row 1: Automatic Sweet Female Voiceover */}
                   <div className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5 min-w-0">
                       {withVoice ? (
@@ -1255,16 +1274,10 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                       )}
                       <div className="min-w-0">
                         <div className="text-xs sm:text-sm font-extrabold text-[var(--text-primary)]">
-                          甜美女聲語音介紹（{visualCopy.langLabel}）
+                          AI 自動甜美女聲旁白（{visualCopy.langLabel}）
                         </div>
                         <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                          {readyVoiceCount === 5
-                            ? hasStaleVoice
-                              ? '偵測到旁白文字已微調，可於下方點擊「重新生成 AI 女聲」同步語音'
-                              : '5 段分鏡女聲已就緒，播放預覽與匯出短片自動精準對時'
-                            : ttsAvailable
-                              ? '尚未合成此語系女聲，點擊下方按鈕或直接按錄製將自動生成'
-                              : '可於各段匯入 MP3／WAV 配音，或於 AI Studio 工作室一鍵合成'}
+                          切換語系、變更語氣或微調文字後自動產生對應音軌並本機快取，點播放或產生短片即自動混入
                         </div>
                       </div>
                     </div>
@@ -1278,7 +1291,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                             min={0.2}
                             max={1}
                             step={0.05}
-                            disabled={isBusy}
+                            disabled={isExporting}
                             value={voiceVolume}
                             onChange={(e) => setVoiceVolume(Number(e.target.value))}
                             aria-label="女聲旁白音量"
@@ -1288,7 +1301,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                       )}
                       <button
                         type="button"
-                        disabled={isBusy}
+                        disabled={isExporting}
                         onClick={() => {
                           stopPreviewAudio();
                           setIsPlaying(false);
@@ -1315,10 +1328,10 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                       )}
                       <div className="min-w-0">
                         <div className="text-xs sm:text-sm font-extrabold text-[var(--text-primary)]">
-                          無版權輕快合成配樂（自動閃避降音）
+                          無版權輕快配樂（有女聲時自動降音襯底）
                         </div>
                         <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                          開啟女聲時自動壓低配樂襯底音量，關閉後可輸出純人聲方便外加熱門配樂
+                          自動閃避女聲不互搶；若想在 TikTok／Reels 外加熱門音樂可單獨關閉配樂
                         </div>
                       </div>
                     </div>
@@ -1332,7 +1345,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                             min={0.15}
                             max={1}
                             step={0.05}
-                            disabled={isBusy}
+                            disabled={isExporting}
                             value={musicVolume}
                             onChange={(e) => setMusicVolume(Number(e.target.value))}
                             aria-label="背景配樂音量"
@@ -1342,7 +1355,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                       )}
                       <button
                         type="button"
-                        disabled={isBusy}
+                        disabled={isExporting}
                         onClick={() => {
                           stopPreviewAudio();
                           setIsPlaying(false);
@@ -1372,17 +1385,17 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                       />
                       <div className="min-w-0">
                         <div className="text-xs sm:text-sm font-extrabold text-[var(--text-primary)]">
-                          影片畫面內動態 CC 字幕（安全區高對比黑底白字）
+                          影片畫面內動態 CC 字幕（高對比安全區）
                         </div>
                         <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                          自動對應 5 段旁白拆成 {ccCues.length} 段精準時間碼；若想僅用 YouTube 外掛字幕可關閉
+                          自動對應 5 段旁白拆成 {ccCues.length} 段精準時間碼；若僅需 YouTube 外掛字幕可關閉
                         </div>
                       </div>
                     </div>
 
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={isExporting}
                       onClick={() => setShowCcSubtitles((prev) => !prev)}
                       className={`min-h-[36px] px-3.5 rounded-full text-xs font-extrabold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
                         showCcSubtitles
@@ -1395,52 +1408,54 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                   </div>
                 </div>
 
-                {/* Recording Progress Bar */}
-                {isRecording && (
+                {/* Export Progress Bar */}
+                {isExporting && (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs font-extrabold">
                       <span className="text-[#5E40B8] dark:text-[#CCB9F7]">
-                        正在即時混音錄製 30 秒高畫質短片，請保持此分頁在前景…
+                        {isAutoGeneratingVoice
+                          ? `正在自動補齊最新甜美女聲音軌（${autoSynthState.doneCount + 1}/${autoSynthState.totalCount}），完成後立即自動合成短片…`
+                          : '正在自動混音並輸出 30 秒高畫質短片，請保持此分頁在前景…'}
                       </span>
-                      <span className="font-mono tabular-nums">{recordProgress}%</span>
+                      <span className="font-mono tabular-nums">{exportProgress}%</span>
                     </div>
                     <div className="h-3 w-full rounded-full bg-[var(--bg-canvas)] border border-[var(--border-notebook)] overflow-hidden">
                       <div
                         className="h-full rounded-full bg-[#A084E8] transition-all duration-150"
-                        style={{ width: `${recordProgress}%` }}
+                        style={{ width: `${exportProgress}%` }}
                       />
                     </div>
                   </div>
                 )}
 
-                {/* Primary Export CTAs: Video + Single SRT + All 6 SRT */}
+                {/* Independent Export CTAs: 30s Video / Single SRT / All 6 SRT */}
                 <div className="flex flex-wrap items-center gap-2.5">
-                  {!isRecording ? (
+                  {!isExporting ? (
                     <button
                       type="button"
-                      disabled={!videoSupportInfo || synthProgress.active}
-                      onClick={() => void handleStartRecordVideo()}
+                      disabled={!videoSupportInfo}
+                      onClick={() => void handleGenerateAndDownloadVideo()}
                       className="tactile-btn min-h-[48px] px-5 py-2.5 text-sm font-extrabold bg-[#A084E8] hover:bg-[#8E70DC] text-white inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-50"
                     >
                       <Download className="w-4 h-4" aria-hidden="true" />
                       <span>
-                        一鍵錄製並下載 30 秒短片（.{videoSupportInfo?.extension ?? 'webm'}）
+                        一鍵產生並下載 30 秒短片（.{videoSupportInfo?.extension ?? 'webm'}）
                       </span>
                     </button>
                   ) : (
                     <button
                       type="button"
-                      onClick={handleCancelRecording}
+                      onClick={handleCancelExport}
                       className="tactile-btn min-h-[48px] px-5 py-2.5 text-sm font-extrabold bg-[#FF5964] text-white inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
                     >
                       <Square className="w-4 h-4 fill-current" aria-hidden="true" />
-                      <span>取消錄製</span>
+                      <span>取消輸出</span>
                     </button>
                   )}
 
                   <button
                     type="button"
-                    disabled={isRecording}
+                    disabled={isExporting}
                     onClick={handleDownloadCurrentSrt}
                     className="tactile-btn-soft min-h-[48px] px-4 py-2 text-xs sm:text-sm font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
                   >
@@ -1450,7 +1465,7 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
 
                   <button
                     type="button"
-                    disabled={isRecording}
+                    disabled={isExporting}
                     onClick={handleDownloadAllSixSrt}
                     className="tactile-btn-soft min-h-[48px] px-4 py-2 text-xs sm:text-sm font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
                   >
@@ -1460,13 +1475,13 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
 
                   {!videoSupportInfo && (
                     <span className="text-xs font-bold text-[#D94E43]">
-                      目前瀏覽器不支援影片錄製，建議改用 Chrome／Edge 桌面版開啟即可一鍵下載。
+                      目前瀏覽器不支援短片輸出，建議改用 Chrome／Edge 桌面版開啟即可一鍵下載。
                     </span>
                   )}
                 </div>
               </div>
 
-              {/* Card 2: Sweet Female Voice Style Selector & 5-Scene Script Editor */}
+              {/* Card 2: Streamlined Sweet Female Voice Style & 5-Scene Script Editor */}
               <div className="bento-card-static p-5 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                   <div className="space-y-0.5">
@@ -1474,203 +1489,112 @@ export function PromoKitStudio({ onExit }: PromoKitStudioProps) {
                       甜美女聲語氣與 5 段旁白／CC 字幕腳本（{visualCopy.langLabel}）
                     </h3>
                     <p className="text-xs font-semibold text-[var(--text-secondary)]">
-                      修改任一段文字會即時同步至畫面動態 CC 字幕與 .srt 檔案；點按分鏡時間即可立即試聽對時。
+                      直接選擇語氣或修改下方文字即可，系統會自動更新甜美女聲音軌、畫面動態 CC 字幕與 .srt 時間軸。
                     </p>
                   </div>
 
-                  {hasCustomVoiceOrScript && (
+                  {hasEditedScript && (
                     <button
                       type="button"
-                      disabled={isBusy}
-                      onClick={() => void handleResetLangVoiceAndScript()}
+                      disabled={isExporting}
+                      onClick={handleResetDefaultScripts}
                       className="tactile-btn-soft min-h-[38px] px-3 py-1.5 text-xs font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                     >
                       <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>還原預設</span>
+                      <span>還原預設腳本</span>
                     </button>
                   )}
                 </div>
 
                 {/* 3 Sweet Female Voice Tone Segmented Controls */}
                 <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="inline-flex flex-wrap items-center gap-1.5 p-1 rounded-2xl bg-[var(--bg-canvas)] border-2 border-[var(--border-notebook)]">
-                      {PROMO_VOICE_STYLE_OPTIONS.map((opt) => {
-                        const active = voiceStyle === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => setVoiceStyle(opt.id)}
-                            className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
-                              active
-                                ? 'bg-[#FF8A80] text-[#2D3142] shadow-sm'
-                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {/* AI Synthesis & Audio Pack Action Buttons */}
-                    <div className="flex flex-wrap items-center gap-2">
-                      {ttsAvailable ? (
-                        synthProgress.active ? (
-                          <button
-                            type="button"
-                            onClick={handleCancelSynth}
-                            className="tactile-btn min-h-[40px] px-4 py-1.5 text-xs font-extrabold bg-[#FF5964] text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                          >
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                            <span>
-                              合成女聲中 {synthProgress.current}/{synthProgress.total}（點此取消）
-                            </span>
-                          </button>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              disabled={isRecording}
-                              onClick={() => void handleSynthesizeScenes([0, 1, 2, 3, 4])}
-                              className="tactile-btn min-h-[40px] px-4 py-1.5 text-xs font-extrabold bg-[#4ECDC4] hover:bg-[#43BEB5] text-[#173533] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                            >
-                              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>
-                                {readyVoiceCount === 5 ? '重錄本語系 5 段女聲' : '合成 5 段 AI 甜美女聲'}
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isRecording}
-                              onClick={() => void handleSynthesizeAllSixLanguages()}
-                              className="tactile-btn-soft min-h-[40px] px-3.5 py-1.5 text-xs font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                            >
-                              <Globe className="w-3.5 h-3.5 text-[#5E40B8] dark:text-[#CCB9F7]" aria-hidden="true" />
-                              <span>一次合成 6 國 (30 段)</span>
-                            </button>
-                          </>
-                        )
-                      ) : (
-                        ttsChecked && (
-                          <span className="text-[11px] font-bold text-[var(--text-secondary)]">
-                            靜態網站模式：自動讀取內建女聲；改詞重錄請於 AI Studio 執行或匯入音檔
-                          </span>
-                        )
-                      )}
-
-                      {readyVoiceCount > 0 && !synthProgress.active && (
+                  <div className="inline-flex flex-wrap items-center gap-1.5 p-1 rounded-2xl bg-[var(--bg-canvas)] border-2 border-[var(--border-notebook)]">
+                    {PROMO_VOICE_STYLE_OPTIONS.map((opt) => {
+                      const active = voiceStyle === opt.id;
+                      return (
                         <button
+                          key={opt.id}
                           type="button"
-                          disabled={isRecording}
-                          onClick={handleDownloadLangAudioPack}
-                          className="tactile-btn-soft min-h-[40px] px-3.5 py-1.5 text-xs font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                          disabled={isExporting}
+                          onClick={() => setVoiceStyle(opt.id)}
+                          className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                            active
+                              ? 'bg-[#FF8A80] text-[#2D3142] shadow-sm'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
                         >
-                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>下載本語系音檔包</span>
+                          {opt.label}
                         </button>
-                      )}
-                    </div>
+                      );
+                    })}
                   </div>
-
                   <p className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                    目前語氣說明：{selectedStyleMeta.description}
+                    目前語氣：{selectedStyleMeta.description}
                   </p>
                 </div>
 
-                {/* 5-Scene Editable Script & Audio Control List */}
+                {/* Minimal 5-Scene Script List (Zero manual upload/download/rerecord clutter) */}
                 <div className="divide-y divide-[var(--border-notebook)] border-t-2 border-[var(--border-notebook)]">
                   {PROMO_VIDEO_SCENES.map((scene) => {
                     const track = voiceTracks.find((tr) => tr.sceneIndex === scene.index);
-                    const hasAudio = Boolean(track?.buffer);
+                    const isGeneratingThis =
+                      isAutoGeneratingVoice && autoSynthState.currentScene === scene.index;
+                    const isReady = Boolean(track?.buffer && track.scriptMatches);
                     const isCurrent =
                       currentSec >= scene.startSec &&
                       (currentSec < scene.endSec ||
                         (scene.index === PROMO_VIDEO_SCENES.length - 1 &&
                           currentSec <= PROMO_VIDEO_DURATION_SEC));
 
-                    const statusText = !hasAudio
-                      ? '尚無音檔'
-                      : !track?.scriptMatches
-                        ? '文案已改・待重錄'
-                        : track?.source === 'custom'
-                          ? '自訂女聲已就緒'
-                          : '內建甜美女聲';
+                    const statusLabel = !withVoice
+                      ? '僅顯示 CC 字幕'
+                      : isGeneratingThis
+                        ? 'AI 自動生成甜美女聲中…'
+                        : isReady
+                          ? '女聲音軌已自動就緒'
+                          : track?.buffer && !track.scriptMatches
+                            ? '文字已微調，將自動更新女聲'
+                            : ttsAvailable
+                              ? '排隊自動生成中'
+                              : '純靜態字幕模式';
 
                     return (
                       <div key={scene.index} className="py-3.5 space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => startPlaybackFrom(scene.startSec)}
-                              className={`font-mono tabular-nums font-extrabold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
-                                isCurrent
-                                  ? 'text-[#5E40B8] dark:text-[#CCB9F7]'
-                                  : 'text-[var(--text-primary)] hover:text-[#5E40B8] dark:hover:text-[#CCB9F7]'
-                              }`}
-                            >
-                              <Play className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true" />
-                              <span>{scene.label}</span>
-                            </button>
-                            <span aria-hidden="true" className="text-[var(--text-secondary)]">
-                              ·
-                            </span>
-                            <span
-                              className={`font-bold ${
-                                !hasAudio
-                                  ? 'text-[#D94E43] dark:text-[#FF9E96]'
-                                  : !track?.scriptMatches
-                                    ? 'text-[#B45309] dark:text-[#FFD166]'
-                                    : 'text-[#147D75] dark:text-[#5CD8CF]'
-                              }`}
-                            >
-                              {statusText}
-                            </span>
-                          </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <button
+                            type="button"
+                            disabled={isExporting}
+                            onClick={() => void startPlaybackFrom(scene.startSec)}
+                            className={`font-mono tabular-nums font-extrabold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                              isCurrent
+                                ? 'text-[#5E40B8] dark:text-[#CCB9F7]'
+                                : 'text-[var(--text-primary)] hover:text-[#5E40B8] dark:hover:text-[#CCB9F7]'
+                            }`}
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true" />
+                            <span>{scene.label}</span>
+                          </button>
 
-                          <div className="flex items-center gap-1.5">
-                            {ttsAvailable && (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleSynthesizeScenes([scene.index])}
-                                className="min-h-[32px] px-2.5 py-1 rounded-xl text-[11px] font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] border border-[var(--border-notebook)] text-[var(--text-primary)] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                              >
-                                <RefreshCw className="w-3 h-3" aria-hidden="true" />
-                                <span>重錄本段</span>
-                              </button>
+                          <span
+                            className={`inline-flex items-center gap-1.5 font-bold ${
+                              isGeneratingThis
+                                ? 'text-[#5E40B8] dark:text-[#CCB9F7]'
+                                : isReady
+                                  ? 'text-[#147D75] dark:text-[#5CD8CF]'
+                                  : 'text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {isGeneratingThis && (
+                              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
                             )}
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleTriggerImportAudio(scene.index)}
-                              className="min-h-[32px] px-2.5 py-1 rounded-xl text-[11px] font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] border border-[var(--border-notebook)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                            >
-                              <Upload className="w-3 h-3" aria-hidden="true" />
-                              <span>匯入</span>
-                            </button>
-                            {hasAudio && (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleDownloadSceneAudio(scene.index)}
-                                className="min-h-[32px] px-2.5 py-1 rounded-xl text-[11px] font-extrabold bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)] border border-[var(--border-notebook)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                              >
-                                <Download className="w-3 h-3" aria-hidden="true" />
-                                <span>音檔</span>
-                              </button>
-                            )}
-                          </div>
+                            <span>{statusLabel}</span>
+                          </span>
                         </div>
 
                         <textarea
                           rows={2}
                           maxLength={260}
-                          disabled={isBusy}
+                          disabled={isExporting}
                           value={currentScripts[scene.index]}
                           onChange={(e) => handleScriptChange(scene.index, e.target.value)}
                           aria-label={`${scene.label} 旁白與 CC 字幕腳本`}

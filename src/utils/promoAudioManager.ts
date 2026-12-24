@@ -5,22 +5,22 @@ import {
 } from '../data/promoVoiceData';
 import { LangCode } from '../i18n/types';
 
-const DB_NAME = 'tw-promo-voice-cache-v1';
+const DB_NAME = 'tw-promo-voice-cache-v2';
 const STORE_NAME = 'scene_clips';
 const DB_VERSION = 1;
 
 export interface CachedSceneVoiceEntry {
   key: string;
   lang: LangCode;
-  sceneIndex: number;
   voiceStyle: PromoVoiceStyleId;
+  sceneIndex: number;
   script: string;
   mimeType: string;
   buffer: ArrayBuffer;
   updatedAt: number;
 }
 
-export type SceneVoiceSource = 'custom' | 'bundled' | 'missing';
+export type SceneVoiceSource = 'cached' | 'bundled' | 'missing';
 
 export interface ResolvedSceneVoiceTrack {
   sceneIndex: number;
@@ -31,8 +31,8 @@ export interface ResolvedSceneVoiceTrack {
   mimeType: string;
 }
 
-function makeClipKey(lang: LangCode, sceneIndex: number): string {
-  return `${lang}:${sceneIndex}`;
+function makeClipKey(lang: LangCode, voiceStyle: PromoVoiceStyleId, sceneIndex: number): string {
+  return `${lang}:${voiceStyle}:${sceneIndex}`;
 }
 
 function openVoiceDb(): Promise<IDBDatabase | null> {
@@ -56,6 +56,7 @@ function openVoiceDb(): Promise<IDBDatabase | null> {
 
 export async function getCachedSceneVoice(
   lang: LangCode,
+  voiceStyle: PromoVoiceStyleId,
   sceneIndex: number
 ): Promise<CachedSceneVoiceEntry | null> {
   const db = await openVoiceDb();
@@ -64,7 +65,7 @@ export async function getCachedSceneVoice(
     try {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
-      const req = store.get(makeClipKey(lang, sceneIndex));
+      const req = store.get(makeClipKey(lang, voiceStyle, sceneIndex));
       req.onsuccess = () => resolve((req.result as CachedSceneVoiceEntry | undefined) ?? null);
       req.onerror = () => resolve(null);
     } catch {
@@ -84,10 +85,10 @@ export async function saveCachedSceneVoice(
   const db = await openVoiceDb();
   if (!db) return;
   const entry: CachedSceneVoiceEntry = {
-    key: makeClipKey(lang, sceneIndex),
+    key: makeClipKey(lang, voiceStyle, sceneIndex),
     lang,
-    sceneIndex,
     voiceStyle,
+    sceneIndex,
     script: script.trim(),
     mimeType,
     buffer: buffer.slice(0),
@@ -105,15 +106,23 @@ export async function saveCachedSceneVoice(
   });
 }
 
-export async function clearCachedLangVoices(lang: LangCode): Promise<void> {
+export async function clearCachedLangVoices(
+  lang: LangCode,
+  voiceStyle?: PromoVoiceStyleId
+): Promise<void> {
   const db = await openVoiceDb();
   if (!db) return;
+  const styles: PromoVoiceStyleId[] = voiceStyle
+    ? [voiceStyle]
+    : ['bright-sweet', 'gentle-warm', 'cheerful-bestie'];
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      for (let i = 0; i < 5; i += 1) {
-        store.delete(makeClipKey(lang, i));
+      for (const st of styles) {
+        for (let i = 0; i < 5; i += 1) {
+          store.delete(makeClipKey(lang, st, i));
+        }
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
@@ -152,19 +161,26 @@ export async function loadBundledSceneVoice(
   return null;
 }
 
+/**
+ * Resolves all 5 scenes for the given (lang, voiceStyle, scripts):
+ * 1. Exact (lang, voiceStyle, sceneIndex) cache in IndexedDB with script-match verification
+ * 2. Bundled static audio fallback (when using default bright-sweet tone & unmodified default script)
+ * 3. Otherwise marks as missing/stale so the auto-synthesizer seamlessly generates only needed scenes
+ */
 export async function resolveLangVoiceTracks(
   lang: LangCode,
+  voiceStyle: PromoVoiceStyleId,
   currentScripts: FiveSceneScripts,
   defaultScripts: FiveSceneScripts
 ): Promise<ResolvedSceneVoiceTrack[]> {
-  const results = await Promise.all(
+  return Promise.all(
     [0, 1, 2, 3, 4].map(async (sceneIndex): Promise<ResolvedSceneVoiceTrack> => {
       const targetScript = currentScripts[sceneIndex].trim();
-      const cached = await getCachedSceneVoice(lang, sceneIndex);
+      const cached = await getCachedSceneVoice(lang, voiceStyle, sceneIndex);
       if (cached && cached.buffer && cached.buffer.byteLength > 256) {
         return {
           sceneIndex,
-          source: 'custom',
+          source: 'cached',
           voiceStyle: cached.voiceStyle,
           scriptMatches: cached.script === targetScript,
           buffer: cached.buffer,
@@ -172,16 +188,18 @@ export async function resolveLangVoiceTracks(
         };
       }
 
-      const bundled = await loadBundledSceneVoice(lang, sceneIndex);
-      if (bundled) {
-        return {
-          sceneIndex,
-          source: 'bundled',
-          voiceStyle: 'bright-sweet',
-          scriptMatches: defaultScripts[sceneIndex].trim() === targetScript,
-          buffer: bundled.buffer,
-          mimeType: bundled.mimeType,
-        };
+      if (voiceStyle === 'bright-sweet' && targetScript === defaultScripts[sceneIndex].trim()) {
+        const bundled = await loadBundledSceneVoice(lang, sceneIndex);
+        if (bundled) {
+          return {
+            sceneIndex,
+            source: 'bundled',
+            voiceStyle: 'bright-sweet',
+            scriptMatches: true,
+            buffer: bundled.buffer,
+            mimeType: bundled.mimeType,
+          };
+        }
       }
 
       return {
@@ -194,8 +212,6 @@ export async function resolveLangVoiceTracks(
       };
     })
   );
-
-  return results;
 }
 
 export async function checkPromoTtsAvailability(): Promise<{
@@ -249,7 +265,7 @@ export async function synthesizeSceneVoiceApi(params: {
 
   const ct = res.headers.get('content-type') || '';
   if (!ct.includes('application/json')) {
-    throw new Error('目前為純靜態網站環境（GitHub Pages），如需即時改詞重配請於 AI Studio 工作室執行，或直接匯入音檔。');
+    throw new Error('自動生成 AI 甜美女聲需於 AI Studio 預覽環境執行；目前靜態網站模式仍可匯出含動態 CC 字幕與配樂的短片。');
   }
 
   const payload = (await res.json()) as {
@@ -259,7 +275,7 @@ export async function synthesizeSceneVoiceApi(params: {
   };
 
   if (!res.ok || !payload.audioBase64) {
-    throw new Error(payload.error || 'AI 甜美女聲合成失敗，請稍後再試。');
+    throw new Error(payload.error || 'AI 甜美女聲自動生成暫時失敗，請點擊重試。');
   }
 
   return {
