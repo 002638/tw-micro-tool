@@ -4,6 +4,11 @@ import {
   PROMO_VISUAL_COPY,
   stripProtocolForDisplay,
 } from '../data/promoKitData';
+import {
+  getActiveCcCue,
+  PROMO_SCENE_SLOTS,
+  TimedCcCue,
+} from '../data/promoVoiceData';
 import { LangCode } from '../i18n/types';
 import { encodeCode39 } from './code39';
 
@@ -19,13 +24,7 @@ export interface PromoVideoSceneMeta {
   label: string;
 }
 
-export const PROMO_VIDEO_SCENES: PromoVideoSceneMeta[] = [
-  { index: 0, startSec: 0, endSec: 4, label: '00:00–00:04 · 開場鉤子' },
-  { index: 1, startSec: 4, endSec: 10, label: '00:04–00:10 · 分帳 & 多國匯率' },
-  { index: 2, startSec: 10, endSec: 16, label: '00:10–00:16 · 台斤換算 & 電費/OT' },
-  { index: 3, startSec: 16, endSec: 23, label: '00:16–00:23 · 載具條碼 & 1955 大字卡' },
-  { index: 4, startSec: 23, endSec: 30, label: '00:23–00:30 · 桌面離線 & QR 掃碼' },
-];
+export const PROMO_VIDEO_SCENES: PromoVideoSceneMeta[] = PROMO_SCENE_SLOTS;
 
 const DISPLAY_FONT = '"Zen Maru Gothic", "Nunito", "Noto Sans TC", "Noto Sans Thai", sans-serif';
 const BODY_FONT = '"Nunito", "Noto Sans TC", "Noto Sans Thai", sans-serif';
@@ -174,7 +173,8 @@ function drawSceneHeaderAndSubtitle(
   caption: string,
   tagBg: string,
   tagColor: string,
-  enter: number
+  enter: number,
+  hideBottomStaticCard: boolean
 ) {
   const W = PROMO_VIDEO_WIDTH;
   const offsetY = (1 - easeOutCubic(enter)) * 42;
@@ -182,7 +182,7 @@ function drawSceneHeaderAndSubtitle(
   ctx.save();
   ctx.globalAlpha = clamp01(enter * 1.4);
 
-  // Top progress pill tag
+  // Top progress tag
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = `800 30px ${BODY_FONT}`;
@@ -201,18 +201,88 @@ function drawSceneHeaderAndSubtitle(
     ctx.fillText(line, W / 2, 232 + i * 72 + offsetY);
   });
 
-  // Bottom Subtitle Bar (clean high-contrast caption safe above TikTok/Reels controls)
-  const capY = 1656;
-  drawCard(ctx, 72, capY, W - 144, 144, 28, '#FFFFFF', '#EFE9E0', 3);
-  ctx.font = `800 32px ${BODY_FONT}`;
-  ctx.fillStyle = '#2D3142';
-  const capLines = wrapText(ctx, caption, W - 210, 2);
-  const startY = capLines.length === 1 ? capY + 72 : capY + 50;
-  capLines.forEach((line, i) => {
-    ctx.fillText(line, W / 2, startY + i * 44);
+  // Static caption card (only shown when burned-in dynamic CC subtitles are turned off)
+  if (!hideBottomStaticCard) {
+    const capY = 1656;
+    drawCard(ctx, 72, capY, W - 144, 144, 28, '#FFFFFF', '#EFE9E0', 3);
+    ctx.font = `800 32px ${BODY_FONT}`;
+    ctx.fillStyle = '#2D3142';
+    const capLines = wrapText(ctx, caption, W - 210, 2);
+    const startY = capLines.length === 1 ? capY + 72 : capY + 50;
+    capLines.forEach((line, i) => {
+      ctx.fillText(line, W / 2, startY + i * 44);
+    });
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a high-contrast, Shorts/TikTok safe-zone dynamic CC subtitle bar synchronized to speech cues.
+ */
+function drawDynamicCcSubtitle(
+  ctx: CanvasRenderingContext2D,
+  ccCues: TimedCcCue[],
+  tSec: number
+): void {
+  const cue = getActiveCcCue(ccCues, tSec);
+  if (!cue || !cue.text.trim()) return;
+
+  const W = PROMO_VIDEO_WIDTH;
+  const elapsed = Math.max(0, tSec - cue.startSec);
+  const remaining = Math.max(0, cue.endSec - tSec);
+  const fadeIn = easeOutCubic(clamp01(elapsed / 0.22));
+  const fadeOut = clamp01(remaining / 0.16);
+  const alpha = Math.min(fadeIn, Math.max(0.25, fadeOut));
+  const slideY = (1 - fadeIn) * 14;
+
+  const boxX = 64;
+  const boxW = W - 128;
+  const boxH = 148;
+  const boxY = 1654 + slideY;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // High-contrast measured dark scrim for WCAG AA+ readability on any frame
+  ctx.shadowColor = 'rgba(28, 25, 23, 0.28)';
+  ctx.shadowBlur = 28;
+  ctx.shadowOffsetY = 10;
+  roundRect(ctx, boxX, boxY, boxW, boxH, 30);
+  ctx.fillStyle = 'rgba(28, 25, 23, 0.90)';
+  ctx.fill();
+  ctx.shadowColor = 'transparent';
+
+  roundRect(ctx, boxX, boxY, boxW, boxH, 30);
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+  ctx.stroke();
+
+  // Subtle cue progress underline at bottom of CC box
+  const cueDur = Math.max(0.2, cue.endSec - cue.startSec);
+  const cueProgress = clamp01((tSec - cue.startSec) / cueDur);
+  const progW = Math.max(24, (boxW - 72) * cueProgress);
+  roundRect(ctx, boxX + 36, boxY + boxH - 12, progW, 5, 2.5);
+  ctx.fillStyle = '#FFD166';
+  ctx.fill();
+
+  // Crisp bold CC subtitle text (1-2 lines centered)
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `800 35px ${BODY_FONT}`;
+  const lines = wrapText(ctx, cue.text, boxW - 88, 2);
+  ctx.fillStyle = '#FFFFFF';
+  const baseLineY = lines.length === 1 ? boxY + 69 : boxY + 46;
+  lines.forEach((line, idx) => {
+    ctx.fillText(line, W / 2, baseLineY + idx * 46);
   });
 
   ctx.restore();
+}
+
+export interface DrawPromoFrameOptions {
+  showCcSubtitles?: boolean;
+  ccCues?: TimedCcCue[];
 }
 
 /**
@@ -223,12 +293,15 @@ export function drawPromoVideoFrame(
   tSec: number,
   lang: LangCode,
   siteUrl: string,
-  qrCanvas: HTMLCanvasElement | null
+  qrCanvas: HTMLCanvasElement | null,
+  options?: DrawPromoFrameOptions
 ): void {
   const W = PROMO_VIDEO_WIDTH;
   const H = PROMO_VIDEO_HEIGHT;
   const copy = PROMO_VISUAL_COPY[lang];
   const displayUrl = stripProtocolForDisplay(siteUrl);
+  const showCc = Boolean(options?.showCcSubtitles && options?.ccCues && options.ccCues.length > 0);
+  const ccCues = options?.ccCues ?? [];
 
   // Base Creamy Oat Background
   ctx.fillStyle = '#FAF8F5';
@@ -252,7 +325,7 @@ export function drawPromoVideoFrame(
   ctx.fill();
   ctx.restore();
 
-  // Top timeline progress bar (clean 5-segment TikTok-style story indicator)
+  // Top timeline progress bar (clean 5-segment story indicator)
   const segGap = 12;
   const barW = W - 96;
   const segW = (barW - segGap * 4) / 5;
@@ -280,10 +353,10 @@ export function drawPromoVideoFrame(
 
     // Big Hero Bento Badge
     ctx.save();
-    ctx.translate(W / 2, 390);
+    ctx.translate(W / 2, 360);
     ctx.scale(pop, pop);
-    drawCard(ctx, -118, -118, 236, 236, 56, '#FFF0EE', '#FFD6D2', 6);
-    ctx.font = '126px sans-serif';
+    drawCard(ctx, -112, -112, 224, 224, 54, '#FFF0EE', '#FFD6D2', 6);
+    ctx.font = '120px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('🍱', 0, 8);
@@ -295,19 +368,19 @@ export function drawPromoVideoFrame(
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    ctx.font = `800 44px ${BODY_FONT}`;
+    ctx.font = `800 42px ${BODY_FONT}`;
     ctx.fillStyle = '#D94E43';
-    ctx.fillText(copy.videoHookTop, W / 2, 595);
+    ctx.fillText(copy.videoHookTop, W / 2, 550);
 
-    ctx.font = `800 72px ${DISPLAY_FONT}`;
+    ctx.font = `800 70px ${DISPLAY_FONT}`;
     ctx.fillStyle = '#2D3142';
     const hookLines = wrapText(ctx, copy.videoHookMain, W - 120, 2);
-    hookLines.forEach((l, i) => ctx.fillText(l, W / 2, 692 + i * 88));
+    hookLines.forEach((l, i) => ctx.fillText(l, W / 2, 646 + i * 84));
 
-    ctx.font = `700 34px ${BODY_FONT}`;
+    ctx.font = `700 32px ${BODY_FONT}`;
     ctx.fillStyle = '#6B7280';
     const subLines = wrapText(ctx, copy.videoHookSub, W - 130, 2);
-    subLines.forEach((l, i) => ctx.fillText(l, W / 2, 870 + i * 48));
+    subLines.forEach((l, i) => ctx.fillText(l, W / 2, 816 + i * 46));
 
     // Animated 6 Bento Tool Preview Cards grid
     const previewItems = [
@@ -324,31 +397,33 @@ export function drawPromoVideoFrame(
       const delay = 0.45 + idx * 0.14;
       const itemAnim = easeOutBack(clamp01((local - delay) / 0.55));
       const cx = 104 + col * 452;
-      const cy = 1020 + row * 196;
+      const cy = 958 + row * 192;
 
       ctx.save();
       ctx.globalAlpha = clamp01((local - delay) / 0.25);
-      ctx.translate(cx + 210, cy + 82);
+      ctx.translate(cx + 210, cy + 80);
       ctx.scale(0.85 + 0.15 * itemAnim, 0.85 + 0.15 * itemAnim);
-      drawCard(ctx, -210, -82, 420, 164, 30, '#FFFFFF', '#F0ECE6', 3);
-      roundRect(ctx, -182, -48, 96, 96, 26);
+      drawCard(ctx, -210, -80, 420, 160, 30, '#FFFFFF', '#F0ECE6', 3);
+      roundRect(ctx, -182, -46, 92, 92, 24);
       ctx.fillStyle = item.bg;
       ctx.fill();
-      ctx.font = '50px sans-serif';
-      ctx.fillText(item.emoji, -134, 4);
+      ctx.font = '48px sans-serif';
+      ctx.fillText(item.emoji, -136, 4);
       ctx.textAlign = 'left';
       ctx.font = `800 34px ${DISPLAY_FONT}`;
       ctx.fillStyle = '#2D3142';
-      ctx.fillText(item.label, -62, 2);
+      ctx.fillText(item.label, -64, 2);
       ctx.textAlign = 'center';
       ctx.restore();
     });
 
-    // Bottom 4 value strip
+    // Value strip positioned cleanly above CC safe zone
     ctx.font = `800 28px ${BODY_FONT}`;
     ctx.fillStyle = '#147D75';
-    ctx.fillText(copy.freeBadges.join('  ·  '), W / 2, 1712);
+    ctx.fillText(copy.freeBadges.join('  ·  '), W / 2, showCc ? 1598 : 1708);
     ctx.restore();
+
+    if (showCc) drawDynamicCcSubtitle(ctx, ccCues, tSec);
     return;
   }
 
@@ -364,7 +439,8 @@ export function drawPromoVideoFrame(
       copy.videoScene2Caption,
       '#FFF0EE',
       '#D94E43',
-      clamp01(local / 0.6)
+      clamp01(local / 0.6),
+      showCc
     );
 
     const phone = drawPhoneShell(ctx, 136, 366, 808, 1230);
@@ -372,7 +448,6 @@ export function drawPromoVideoFrame(
     roundRect(ctx, phone.ix, phone.iy, phone.iw, phone.ih, 44);
     ctx.clip();
 
-    // Animated Bill Splitter Card (Top half of phone)
     const billEnter = easeOutCubic(clamp01(local / 0.7));
     const countRatio = easeOutCubic(clamp01((local - 0.5) / 1.4));
     const animatedPerPerson = Math.round(465 * countRatio);
@@ -401,7 +476,6 @@ export function drawPromoVideoFrame(
     ctx.fillStyle = '#D94E43';
     ctx.fillText(`NT$ ${animatedPerPerson.toLocaleString('en-US')}`, phone.ix + 86, phone.iy + 306);
 
-    // Copy CTA button bounce at 2.2s
     const btnPress = local > 2.1 && local < 2.45 ? 0.95 : 1;
     ctx.save();
     ctx.translate(phone.ix + phone.iw / 2, phone.iy + 448);
@@ -415,7 +489,6 @@ export function drawPromoVideoFrame(
     ctx.fillText(local >= 2.3 ? '✓ 已複製 LINE 收款訊息！' : '一鍵複製 LINE 收款訊息 + 圖卡', 0, 2);
     ctx.restore();
 
-    // Animated Multi-Currency Remittance Card (Bottom half slides in at 2.4s)
     const fxEnter = easeOutBack(clamp01((local - 2.3) / 0.75));
     const fxY = phone.iy + 610 + (1 - fxEnter) * 140;
     ctx.save();
@@ -461,6 +534,7 @@ export function drawPromoVideoFrame(
     ctx.restore();
 
     ctx.restore();
+    if (showCc) drawDynamicCcSubtitle(ctx, ccCues, tSec);
     return;
   }
 
@@ -476,7 +550,8 @@ export function drawPromoVideoFrame(
       copy.videoScene3Caption,
       '#E9FAF8',
       '#147D75',
-      clamp01(local / 0.6)
+      clamp01(local / 0.6),
+      showCc
     );
 
     const phone = drawPhoneShell(ctx, 136, 366, 808, 1230);
@@ -484,7 +559,6 @@ export function drawPromoVideoFrame(
     roundRect(ctx, phone.ix, phone.iy, phone.iw, phone.ih, 44);
     ctx.clip();
 
-    // Card 1: Taiwan Life Converter
     const c1 = easeOutCubic(clamp01(local / 0.65));
     drawCard(ctx, phone.ix + 32, phone.iy + 68 + (1 - c1) * 40, phone.iw - 64, 396, 32, '#FFFFFF', '#B8EDE8', 3);
     ctx.textAlign = 'left';
@@ -513,7 +587,6 @@ export function drawPromoVideoFrame(
       ctx.textAlign = 'left';
     });
 
-    // Card 2: Rent Electricity
     const c2 = easeOutCubic(clamp01((local - 1.4) / 0.7));
     ctx.save();
     ctx.globalAlpha = clamp01((local - 1.3) / 0.4);
@@ -523,7 +596,6 @@ export function drawPromoVideoFrame(
     ctx.fillStyle = '#D94E43';
     ctx.fillText('⚡ 租屋電費 vs 台電級距', phone.ix + 64, y2 + 54);
 
-    // Animated comparison bars
     const barProgress = easeOutCubic(clamp01((local - 1.9) / 1.1));
     ctx.font = `700 24px ${BODY_FONT}`;
     ctx.fillStyle = '#4B5563';
@@ -550,7 +622,6 @@ export function drawPromoVideoFrame(
     ctx.textAlign = 'left';
     ctx.restore();
 
-    // Card 3: Overtime Pay
     const c3 = easeOutBack(clamp01((local - 2.9) / 0.7));
     ctx.save();
     ctx.globalAlpha = clamp01((local - 2.8) / 0.4);
@@ -571,6 +642,7 @@ export function drawPromoVideoFrame(
     ctx.restore();
 
     ctx.restore();
+    if (showCc) drawDynamicCcSubtitle(ctx, ccCues, tSec);
     return;
   }
 
@@ -586,7 +658,8 @@ export function drawPromoVideoFrame(
       copy.videoScene4Caption,
       '#FFECEE',
       '#C62834',
-      clamp01(local / 0.6)
+      clamp01(local / 0.6),
+      showCc
     );
 
     const phone = drawPhoneShell(ctx, 136, 366, 808, 1230);
@@ -594,7 +667,6 @@ export function drawPromoVideoFrame(
     roundRect(ctx, phone.ix, phone.iy, phone.iw, phone.ih, 44);
     ctx.clip();
 
-    // Top half: Pure White High-Contrast Code 39 Barcode with Animated Scanner Laser
     const barEnter = easeOutCubic(clamp01(local / 0.65));
     drawCard(ctx, phone.ix + 32, phone.iy + 68 + (1 - barEnter) * 40, phone.iw - 64, 420, 32, '#FFFFFF', '#4ECDC4', 4);
     ctx.textAlign = 'left';
@@ -603,7 +675,6 @@ export function drawPromoVideoFrame(
     ctx.fillStyle = '#147D75';
     ctx.fillText('📱 雲端發票載具條碼卡', phone.ix + 64, phone.iy + 124);
 
-    // Pure white scanner zone
     roundRect(ctx, phone.ix + 58, phone.iy + 168, phone.iw - 116, 260, 22);
     ctx.fillStyle = '#FFFFFF';
     ctx.fill();
@@ -621,7 +692,6 @@ export function drawPromoVideoFrame(
       ctx.fillRect(bx + bar.x * uW, phone.iy + 196, Math.max(1.5, bar.width * uW), 144);
     }
 
-    // Smooth scanner beam sweep across barcode
     const beamPos = (Math.sin(local * 2.8) + 1) / 2;
     const beamY = phone.iy + 206 + beamPos * 124;
     ctx.fillStyle = 'rgba(255, 89, 100, 0.72)';
@@ -632,14 +702,12 @@ export function drawPromoVideoFrame(
     ctx.fillStyle = '#111827';
     ctx.fillText(code, phone.ix + phone.iw / 2, phone.iy + 388);
 
-    // Bottom half: 1955 Hotlines + Full-Screen High-Contrast Bilingual Big Card
     const cardEnter = easeOutBack(clamp01((local - 1.8) / 0.75));
     const cardY = phone.iy + 518 + (1 - cardEnter) * 100;
     ctx.save();
     ctx.globalAlpha = clamp01((local - 1.7) / 0.4);
     drawCard(ctx, phone.ix + 32, cardY, phone.iw - 64, 616, 36, '#2D3142', '#FF5964', 5);
 
-    // Hotline pills row
     const nums = ['110 報警', '119 救護', '1955 移工專線'];
     nums.forEach((n, idx) => {
       const nx = phone.ix + 60 + idx * 224;
@@ -651,7 +719,6 @@ export function drawPromoVideoFrame(
       ctx.fillText(n, nx + 103, cardY + 68);
     });
 
-    // Switch between 2 real cards halfway through scene 4!
     const showSecondCard = local > 4.2;
     ctx.font = `700 24px ${BODY_FONT}`;
     ctx.fillStyle = '#FFD166';
@@ -694,6 +761,7 @@ export function drawPromoVideoFrame(
     ctx.restore();
 
     ctx.restore();
+    if (showCc) drawDynamicCcSubtitle(ctx, ccCues, tSec);
     return;
   }
 
@@ -707,122 +775,314 @@ export function drawPromoVideoFrame(
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  // Top Bento Icon + Headline
+  // Top Bento Icon + Headline (compact vertical rhythm when CC is visible)
   ctx.save();
-  ctx.translate(W / 2, 230);
+  ctx.translate(W / 2, 206);
   ctx.scale(pop, pop);
-  drawCard(ctx, -78, -78, 156, 156, 38, '#E9FAF8', '#4ECDC4', 5);
-  ctx.font = '82px sans-serif';
+  drawCard(ctx, -74, -74, 148, 148, 36, '#E9FAF8', '#4ECDC4', 5);
+  ctx.font = '78px sans-serif';
   ctx.fillText('🍱', 0, 6);
   ctx.restore();
 
-  ctx.font = `800 60px ${DISPLAY_FONT}`;
+  ctx.font = `800 58px ${DISPLAY_FONT}`;
   ctx.fillStyle = '#2D3142';
   const endTitleLines = wrapText(ctx, copy.videoScene5Title, W - 120, 2);
-  endTitleLines.forEach((l, i) => ctx.fillText(l, W / 2, 396 + i * 74));
+  endTitleLines.forEach((l, i) => ctx.fillText(l, W / 2, 366 + i * 70));
 
-  ctx.font = `700 32px ${BODY_FONT}`;
+  ctx.font = `700 30px ${BODY_FONT}`;
   ctx.fillStyle = '#6B7280';
-  ctx.fillText(copy.videoScene5Sub, W / 2, 554);
+  ctx.fillText(copy.videoScene5Sub, W / 2, 514);
 
   // Real Scannable QR Code Center Card
   ctx.save();
-  ctx.translate(W / 2, 956);
+  ctx.translate(W / 2, 886);
   ctx.scale(qrPop, qrPop);
-  drawCard(ctx, -290, -290, 580, 580, 48, '#FFFFFF', '#4ECDC4', 6);
+  drawCard(ctx, -276, -276, 552, 552, 46, '#FFFFFF', '#4ECDC4', 6);
   if (qrCanvas) {
-    ctx.drawImage(qrCanvas, -220, -220, 440, 440);
+    ctx.drawImage(qrCanvas, -212, -212, 424, 424);
   }
   ctx.restore();
 
   // Prominent URL Pill
-  drawCard(ctx, 96, 1320, W - 192, 108, 54, '#FFFFFF', '#FF8A80', 4);
-  ctx.font = `800 34px ${MONO_FONT}`;
+  drawCard(ctx, 96, 1224, W - 192, 102, 51, '#FFFFFF', '#FF8A80', 4);
+  ctx.font = `800 33px ${MONO_FONT}`;
   ctx.fillStyle = '#D94E43';
-  ctx.fillText(displayUrl, W / 2, 1375);
+  ctx.fillText(displayUrl, W / 2, 1276);
 
   // CTA Button Banner
   const ctaBounce = 1 + Math.sin(local * 4.2) * 0.02;
   ctx.save();
-  ctx.translate(W / 2, 1536);
+  ctx.translate(W / 2, 1424);
   ctx.scale(ctaBounce, ctaBounce);
-  roundRect(ctx, -400, -56, 800, 112, 56);
+  roundRect(ctx, -400, -52, 800, 104, 52);
   ctx.fillStyle = '#FF8A80';
   ctx.fill();
-  ctx.font = `800 38px ${DISPLAY_FONT}`;
+  ctx.font = `800 36px ${DISPLAY_FONT}`;
   ctx.fillStyle = '#FFFFFF';
   ctx.fillText(copy.videoScene5Cta, 0, 2);
   ctx.restore();
 
   // 6 Languages footer strip
-  ctx.font = `700 28px ${BODY_FONT}`;
+  ctx.font = `700 26px ${BODY_FONT}`;
   ctx.fillStyle = '#147D75';
-  ctx.fillText('繁體中文 · English · Tiếng Việt · Bahasa ID · Tagalog · ภาษาไทย', W / 2, 1696);
+  ctx.fillText(
+    '繁體中文 · English · Tiếng Việt · Bahasa ID · Tagalog · ภาษาไทย',
+    W / 2,
+    showCc ? 1564 : 1660
+  );
+
+  if (showCc) drawDynamicCcSubtitle(ctx, ccCues, tSec);
+}
+
+// ============================================================================
+// Web Audio Scheduling (Auto-Ducked Gentle BGM + 5-Scene Sweet Female Voices)
+// ============================================================================
+
+function getAudioContextCtor(): typeof AudioContext | null {
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext ||
+    null
+  );
+}
+
+async function decodeVoiceRawBuffers(
+  audioCtx: AudioContext,
+  rawTracks: (ArrayBuffer | null)[]
+): Promise<(AudioBuffer | null)[]> {
+  return Promise.all(
+    rawTracks.map(async (raw) => {
+      if (!raw || raw.byteLength < 256) return null;
+      try {
+        // Clone ArrayBuffer because decodeAudioData detaches its input
+        return await audioCtx.decodeAudioData(raw.slice(0));
+      } catch {
+        return null;
+      }
+    })
+  );
+}
+
+function scheduleGentleBgm(
+  audioCtx: AudioContext,
+  targetNode: AudioNode,
+  fromSec: number,
+  totalDurationSec: number,
+  gainLevel: number,
+  anchorAudioTime: number
+): OscillatorNode[] {
+  const bgmGain = audioCtx.createGain();
+  bgmGain.gain.value = Math.max(0.001, gainLevel);
+  bgmGain.connect(targetNode);
+
+  const chords = [
+    [261.63, 329.63, 392.0, 493.88],
+    [349.23, 440.0, 523.25, 659.25],
+    [392.0, 493.88, 587.33, 659.25],
+    [220.0, 329.63, 392.0, 523.25],
+  ];
+
+  const stepSec = 0.375;
+  const firstStep = Math.max(0, Math.floor(fromSec / stepSec));
+  const totalSteps = Math.ceil(totalDurationSec / stepSec);
+  const startedOscs: OscillatorNode[] = [];
+
+  for (let i = firstStep; i < totalSteps; i += 1) {
+    const timelineSec = i * stepSec;
+    if (timelineSec < fromSec - 0.01) continue;
+    const noteTime = anchorAudioTime + (timelineSec - fromSec);
+    const chord = chords[Math.floor(i / 8) % chords.length];
+    const freq = chord[i % chord.length];
+
+    const osc = audioCtx.createOscillator();
+    const noteGain = audioCtx.createGain();
+    osc.type = i % 4 === 0 ? 'triangle' : 'sine';
+    osc.frequency.setValueAtTime(freq, noteTime);
+
+    noteGain.gain.setValueAtTime(0.0001, noteTime);
+    noteGain.gain.exponentialRampToValueAtTime(0.42, noteTime + 0.025);
+    noteGain.gain.exponentialRampToValueAtTime(0.0001, noteTime + stepSec * 1.4);
+
+    osc.connect(noteGain);
+    noteGain.connect(bgmGain);
+    osc.start(noteTime);
+    osc.stop(noteTime + stepSec * 1.5);
+    startedOscs.push(osc);
+  }
+
+  return startedOscs;
+}
+
+function scheduleVoiceClips(
+  audioCtx: AudioContext,
+  targetNode: AudioNode,
+  decodedBuffers: (AudioBuffer | null)[],
+  fromSec: number,
+  voiceGainLevel: number,
+  anchorAudioTime: number
+): AudioBufferSourceNode[] {
+  const voiceGain = audioCtx.createGain();
+  voiceGain.gain.value = Math.max(0.01, voiceGainLevel);
+  voiceGain.connect(targetNode);
+
+  const startedSources: AudioBufferSourceNode[] = [];
+
+  PROMO_SCENE_SLOTS.forEach((slot, idx) => {
+    const buffer = decodedBuffers[idx];
+    if (!buffer) return;
+
+    const clipStartOnTimeline = slot.startSec + 0.14;
+    const maxSlotDur = Math.max(1.2, slot.endSec - slot.startSec - 0.26);
+
+    // Gently speed up only if a custom edited line slightly exceeds the scene slot
+    const playbackRate =
+      buffer.duration > maxSlotDur ? Math.min(1.22, buffer.duration / maxSlotDur) : 1.0;
+    const effectiveDur = buffer.duration / playbackRate;
+    const clipEndOnTimeline = Math.min(slot.endSec - 0.04, clipStartOnTimeline + effectiveDur);
+
+    if (fromSec >= clipEndOnTimeline) return;
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.value = playbackRate;
+    src.connect(voiceGain);
+
+    if (fromSec <= clipStartOnTimeline) {
+      const when = anchorAudioTime + (clipStartOnTimeline - fromSec);
+      const maxPlay = Math.max(0.1, clipEndOnTimeline - clipStartOnTimeline);
+      src.start(when, 0, maxPlay * playbackRate);
+    } else {
+      const elapsedIntoClip = fromSec - clipStartOnTimeline;
+      const offsetSec = elapsedIntoClip * playbackRate;
+      const remainingTimeline = Math.max(0.05, clipEndOnTimeline - fromSec);
+      if (offsetSec < buffer.duration) {
+        src.start(anchorAudioTime, offsetSec, remainingTimeline * playbackRate);
+      }
+    }
+    startedSources.push(src);
+  });
+
+  return startedSources;
+}
+
+export interface PreviewAudioStartOptions {
+  fromSec: number;
+  withVoice: boolean;
+  withMusic: boolean;
+  voiceVolume: number;
+  musicVolume: number;
+  voiceRawTracks: (ArrayBuffer | null)[];
 }
 
 /**
- * Generates a gentle, copyright-free pastel kalimba-style arpeggio audio stream via Web Audio API.
+ * Synchronized live preview audio controller (sweet female narration + auto-ducked pastel BGM).
  */
-function createGentleBgmStream(durationSec: number): {
-  stream: MediaStream;
-  stop: () => void;
-} | null {
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return null;
+export class PromoPreviewAudioController {
+  private audioCtx: AudioContext | null = null;
+  private activeOscs: OscillatorNode[] = [];
+  private activeSources: AudioBufferSourceNode[] = [];
+  private generationToken = 0;
 
-    const audioCtx = new AudioCtx();
-    const dest = audioCtx.createMediaStreamDestination();
-    const masterGain = audioCtx.createGain();
-    masterGain.gain.value = 0.14;
-    masterGain.connect(dest);
+  async start(opts: PreviewAudioStartOptions): Promise<void> {
+    this.stop();
+    if (!opts.withVoice && !opts.withMusic) return;
 
-    // Warm Cmaj7 -> Fmaj7 -> G6 -> Am7 upbeat pastel chord progression
-    const chords = [
-      [261.63, 329.63, 392.0, 493.88],
-      [349.23, 440.0, 523.25, 659.25],
-      [392.0, 493.88, 587.33, 659.25],
-      [220.0, 329.63, 392.0, 523.25],
-    ];
+    const AudioCtx = getAudioContextCtor();
+    if (!AudioCtx) return;
 
-    const stepSec = 0.375; // 160 eighth-note bpm gentle lofi bounce
-    const totalSteps = Math.ceil(durationSec / stepSec);
-    const startTime = audioCtx.currentTime + 0.05;
+    const myToken = ++this.generationToken;
+    const ctx = new AudioCtx();
+    this.audioCtx = ctx;
 
-    for (let i = 0; i < totalSteps; i += 1) {
-      const chord = chords[Math.floor(i / 8) % chords.length];
-      const freq = chord[i % chord.length];
-      const noteTime = startTime + i * stepSec;
-
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.type = i % 4 === 0 ? 'triangle' : 'sine';
-      osc.frequency.setValueAtTime(freq, noteTime);
-
-      gain.gain.setValueAtTime(0.0001, noteTime);
-      gain.gain.exponentialRampToValueAtTime(0.45, noteTime + 0.025);
-      gain.gain.exponentialRampToValueAtTime(0.0001, noteTime + stepSec * 1.4);
-
-      osc.connect(gain);
-      gain.connect(masterGain);
-      osc.start(noteTime);
-      osc.stop(noteTime + stepSec * 1.5);
+    try {
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+    } catch {
+      // Browser autoplay policy may require direct user click
     }
 
-    return {
-      stream: dest.stream,
-      stop: () => {
-        try {
-          void audioCtx.close();
-        } catch {
-          // Ignore close errors
-        }
-      },
-    };
-  } catch {
-    return null;
+    const decodedVoices = opts.withVoice
+      ? await decodeVoiceRawBuffers(ctx, opts.voiceRawTracks)
+      : [null, null, null, null, null];
+
+    // Abort if stopped/restarted while decoding
+    if (myToken !== this.generationToken || this.audioCtx !== ctx) {
+      try {
+        await ctx.close();
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    const hasAnyVoice = decodedVoices.some((b) => b !== null);
+    if (!hasAnyVoice && !opts.withMusic) {
+      this.stop();
+      return;
+    }
+
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -16;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 3;
+    compressor.connect(ctx.destination);
+
+    const anchor = ctx.currentTime + 0.04;
+
+    if (opts.withMusic) {
+      // Auto-duck background music whenever sweet female narration is active
+      const duckedBase = hasAnyVoice ? 0.05 : 0.14;
+      this.activeOscs = scheduleGentleBgm(
+        ctx,
+        compressor,
+        opts.fromSec,
+        PROMO_VIDEO_DURATION_SEC + 0.2,
+        duckedBase * Math.max(0.05, opts.musicVolume),
+        anchor
+      );
+    }
+
+    if (hasAnyVoice) {
+      this.activeSources = scheduleVoiceClips(
+        ctx,
+        compressor,
+        decodedVoices,
+        opts.fromSec,
+        0.96 * Math.max(0.1, opts.voiceVolume),
+        anchor
+      );
+    }
+  }
+
+  stop(): void {
+    this.generationToken += 1;
+    this.activeOscs.forEach((osc) => {
+      try {
+        osc.stop();
+      } catch {
+        // Ignore
+      }
+    });
+    this.activeSources.forEach((src) => {
+      try {
+        src.stop();
+      } catch {
+        // Ignore
+      }
+    });
+    this.activeOscs = [];
+    this.activeSources = [];
+
+    if (this.audioCtx) {
+      const ctx = this.audioCtx;
+      this.audioCtx = null;
+      try {
+        void ctx.close();
+      } catch {
+        // Ignore
+      }
+    }
   }
 }
 
@@ -848,6 +1108,12 @@ export interface RecordPromoVideoOptions {
   lang: LangCode;
   siteUrl: string;
   withMusic: boolean;
+  withVoice: boolean;
+  voiceVolume: number;
+  musicVolume: number;
+  voiceRawTracks: (ArrayBuffer | null)[];
+  showCcSubtitles: boolean;
+  ccCues: TimedCcCue[];
   onProgress: (progressRatio: number, currentSec: number) => void;
   signal?: AbortSignal;
 }
@@ -859,7 +1125,8 @@ export interface RecordPromoVideoResult {
 }
 
 /**
- * Records a full 1080x1920 @ 30fps, 30-second promotional tutorial video locally in the browser.
+ * Records a full 1080x1920 @ 30fps, 30-second promotional tutorial video with sweet female narration,
+ * auto-ducked pastel BGM, and synchronized dynamic CC subtitles.
  */
 export async function recordPromoVideo30s(
   options: RecordPromoVideoOptions
@@ -879,16 +1146,84 @@ export async function recordPromoVideo30s(
     throw new Error('CANVAS_CONTEXT_UNAVAILABLE');
   }
 
-  // Draw initial frame before starting captureStream
-  drawPromoVideoFrame(ctx, 0, options.lang, options.siteUrl, qrCanvas);
+  const frameOpts: DrawPromoFrameOptions = {
+    showCcSubtitles: options.showCcSubtitles,
+    ccCues: options.ccCues,
+  };
+
+  drawPromoVideoFrame(ctx, 0, options.lang, options.siteUrl, qrCanvas, frameOpts);
 
   const videoStream = canvas.captureStream(PROMO_VIDEO_FPS);
-  const bgm = options.withMusic ? createGentleBgmStream(PROMO_VIDEO_DURATION_SEC + 0.5) : null;
+
+  // Build unified broadcast-balanced Web Audio master bus (voice + auto-ducked BGM)
+  let recordAudioCtx: AudioContext | null = null;
+  let audioStream: MediaStream | null = null;
+  const AudioCtx = getAudioContextCtor();
+  const wantsAnyAudio = options.withMusic || options.withVoice;
+
+  if (wantsAnyAudio && AudioCtx) {
+    recordAudioCtx = new AudioCtx();
+    try {
+      if (recordAudioCtx.state === 'suspended') {
+        await recordAudioCtx.resume();
+      }
+    } catch {
+      // Ignore
+    }
+
+    const decodedVoices = options.withVoice
+      ? await decodeVoiceRawBuffers(recordAudioCtx, options.voiceRawTracks)
+      : [null, null, null, null, null];
+    const hasAnyVoice = decodedVoices.some((b) => b !== null);
+
+    if (hasAnyVoice || options.withMusic) {
+      const dest = recordAudioCtx.createMediaStreamDestination();
+      const compressor = recordAudioCtx.createDynamicsCompressor();
+      compressor.threshold.value = -15;
+      compressor.knee.value = 18;
+      compressor.ratio.value = 3.2;
+      compressor.connect(dest);
+
+      const anchor = recordAudioCtx.currentTime + 0.08;
+
+      if (options.withMusic) {
+        const duckedBase = hasAnyVoice ? 0.05 : 0.14;
+        scheduleGentleBgm(
+          recordAudioCtx,
+          compressor,
+          0,
+          PROMO_VIDEO_DURATION_SEC + 0.5,
+          duckedBase * Math.max(0.05, options.musicVolume),
+          anchor
+        );
+      }
+
+      if (hasAnyVoice) {
+        scheduleVoiceClips(
+          recordAudioCtx,
+          compressor,
+          decodedVoices,
+          0,
+          0.98 * Math.max(0.1, options.voiceVolume),
+          anchor
+        );
+      }
+
+      audioStream = dest.stream;
+    } else {
+      try {
+        await recordAudioCtx.close();
+      } catch {
+        // Ignore
+      }
+      recordAudioCtx = null;
+    }
+  }
 
   const combinedStream = new MediaStream();
   videoStream.getVideoTracks().forEach((track) => combinedStream.addTrack(track));
-  if (bgm) {
-    bgm.stream.getAudioTracks().forEach((track) => combinedStream.addTrack(track));
+  if (audioStream) {
+    audioStream.getAudioTracks().forEach((track) => combinedStream.addTrack(track));
   }
 
   const recorderOptions: MediaRecorderOptions = {
@@ -909,7 +1244,14 @@ export async function recordPromoVideo30s(
       if (rafId) cancelAnimationFrame(rafId);
       combinedStream.getTracks().forEach((t) => t.stop());
       videoStream.getTracks().forEach((t) => t.stop());
-      bgm?.stop();
+      if (recordAudioCtx) {
+        try {
+          void recordAudioCtx.close();
+        } catch {
+          // Ignore
+        }
+        recordAudioCtx = null;
+      }
     };
 
     const handleAbort = () => {
@@ -966,7 +1308,7 @@ export async function recordPromoVideo30s(
       const elapsedSec = (nowMs - startMs) / 1000;
       const clampedSec = Math.min(PROMO_VIDEO_DURATION_SEC, elapsedSec);
 
-      drawPromoVideoFrame(ctx, clampedSec, options.lang, options.siteUrl, qrCanvas);
+      drawPromoVideoFrame(ctx, clampedSec, options.lang, options.siteUrl, qrCanvas, frameOpts);
       options.onProgress(clampedSec / PROMO_VIDEO_DURATION_SEC, clampedSec);
 
       if (elapsedSec >= PROMO_VIDEO_DURATION_SEC) {
