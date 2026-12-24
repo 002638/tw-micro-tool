@@ -26,6 +26,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { HolidayCalendarTool } from './components/HolidayCalendarTool';
 import { HomeHub, SmartJumpAction } from './components/HomeHub';
 import { InvoiceBarcodeTool } from './components/InvoiceBarcodeTool';
+import { PromoKitStudio } from './components/PromoKitStudio';
 import { PWAFeedbackOverlay } from './components/PWAInstallSection';
 import { RentElectricityTool } from './components/RentElectricityTool';
 import { SalaryOvertimeTool } from './components/SalaryOvertimeTool';
@@ -71,6 +72,21 @@ const DEFAULT_RECENTS: ToolId[] = [
 ];
 
 const VALID_VIEW_IDS = new Set<string>(['home', 'favorites', ...TOOL_CATALOG.map((t) => t.id)]);
+
+function isPromoModeFromUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const promo = params.get('promo');
+    if (promo === '1' || promo === 'true') return true;
+    if (window.location.hash.replace(/^#\/?/, '').trim().toLowerCase() === 'promo') {
+      return true;
+    }
+  } catch {
+    // Ignore URL errors
+  }
+  return false;
+}
 
 function getInitialViewFromUrl(): ViewId {
   if (typeof window === 'undefined') return 'home';
@@ -144,6 +160,7 @@ function AppShell() {
   const traffic = useTrafficStats();
 
   const [activeView, setActiveView] = useState<ViewId>(getInitialViewFromUrl);
+  const [isPromoMode, setIsPromoMode] = useState<boolean>(isPromoModeFromUrl);
   const [recentTools, setRecentTools] = useState<ToolId[]>(() =>
     loadToolList(RECENT_STORAGE_KEY, DEFAULT_RECENTS)
   );
@@ -180,9 +197,10 @@ function AppShell() {
     }
   }, [fontScale]);
 
-  // Listen for browser Back/Forward navigation on ?tool= URLs
+  // Listen for browser Back/Forward navigation on ?tool= and ?promo=1 URLs
   useEffect(() => {
     const handlePopState = () => {
+      setIsPromoMode(isPromoModeFromUrl());
       setActiveView(getInitialViewFromUrl());
     };
     window.addEventListener('popstate', handlePopState);
@@ -191,14 +209,18 @@ function AppShell() {
 
   // Record anonymous tool popularity view at most once per tab session
   useEffect(() => {
-    if (activeView !== 'home' && activeView !== 'favorites') {
+    if (!isPromoMode && activeView !== 'home' && activeView !== 'favorites') {
       traffic.recordToolView(activeView);
     }
-  }, [activeView, traffic.recordToolView]);
+  }, [activeView, isPromoMode, traffic.recordToolView]);
 
   // Keep document.title, canonical URL, and og:url in sync across views & languages
   useEffect(() => {
     if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    if (isPromoMode) {
+      document.title = `推廣素材工作室｜${t('appName')}`;
+      return;
+    }
     const basePageUrl = `${window.location.origin}${window.location.pathname}`;
     const currentUrl =
       activeView === 'home' ? basePageUrl : `${basePageUrl}?tool=${encodeURIComponent(activeView)}`;
@@ -231,7 +253,22 @@ function AppShell() {
       document.head.appendChild(ogUrl);
     }
     ogUrl.content = currentUrl;
-  }, [activeView, lang, t]);
+  }, [activeView, isPromoMode, lang, t]);
+
+  const handleExitPromoMode = () => {
+    setIsPromoMode(false);
+    setActiveView('home');
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('promo');
+      url.searchParams.delete('tool');
+      url.hash = '';
+      window.history.pushState({ view: 'home' }, '', url.toString());
+    } catch {
+      // Ignore history errors
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const handleOpenTrafficModal = () => {
     setIsTrafficModalOpen(true);
@@ -380,6 +417,10 @@ function AppShell() {
       : TOOL_CATALOG.find((item) => item.id === activeView) ?? null;
 
   const isCurrentFavorite = currentToolMeta ? favoriteTools.includes(currentToolMeta.id) : false;
+
+  if (isPromoMode) {
+    return <PromoKitStudio onExit={handleExitPromoMode} />;
+  }
 
   return (
     <div className="min-h-dvh flex bg-[var(--bg-canvas)] text-[var(--text-primary)] transition-colors">
